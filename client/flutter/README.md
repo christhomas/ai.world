@@ -1,4 +1,4 @@
-# AI World on the phone
+# AI World on Android, Android TV, and iOS
 
 `flutter run` builds the installed game. It opens on a title that starts a new local game,
 continues the last one, or lists every game kept on the phone to play, export or delete (`KeptGames`). A game exported
@@ -16,6 +16,28 @@ shops, quests, hiring, gifts, shrines, the jail. The app shows them all on the g
 `ConversationBand`: the speaker's own portrait, painted by the game and sent once, the words, and
 the answers as a list of 44px rows of their own, with − and + on a row that carries a number.
 While somebody talks the world's controls are parked, as they are on the page.
+
+## Android TV controls
+
+Install the Android APK and open **AI World** from the TV launcher. New Game runs locally on the
+TV. Continue and Saved Games use the TV's own saves. Join a World takes a shared-world invite.
+
+Pair a Bluetooth controller in Android TV's accessory settings. A phone joystick app can use
+the same controls if it pairs as a standard Bluetooth HID gamepad and sends Android gamepad
+buttons and joystick axes.
+
+| Control | In the game |
+| --- | --- |
+| Left stick or D-pad | Walk |
+| Right stick left/right | Turn the view |
+| A or remote OK | Talk or use |
+| X | Attack |
+| Hold LB / RB | Guard / run |
+| Y / Select | Pack / map |
+| Start or remote Back | Options |
+| B or remote Back in a book | Go back |
+
+Use the D-pad or left stick to move focus in menus, and A or remote OK to select.
 
 ## The development scene feed
 

@@ -5,6 +5,7 @@ import 'package:ai_world_flutter/src/shell/input_owner.dart';
 import 'package:ai_world_flutter/src/shell/ledger_shell.dart';
 import 'package:ai_world_flutter/src/shell/ledger_tokens.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Two columns, red then blue, as `src/mobile/portraits.ts` sends a face.
@@ -24,12 +25,12 @@ Map<String, dynamic> shelf(int rows, {bool atChoices = true}) => {
 void main() {
   final t = LedgerTokens.all[LedgerTheme.stone]!;
   final calls = <String>[];
-  Future<void> band(WidgetTester tester, Map<String, dynamic> talk, {Map<String, Map<String, dynamic>> faces = const {}}) async {
+  Future<void> band(WidgetTester tester, Map<String, dynamic> talk, {Map<String, Map<String, dynamic>> faces = const {}, bool tvMode = false}) async {
     calls.clear();
     await tester.binding.setSurfaceSize(const Size(844, 390));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await tester.pumpWidget(MaterialApp(home: Scaffold(body: Align(alignment: Alignment.bottomCenter,
-      child: SizedBox(width: 492, child: ConversationBand(talk: talk, portraits: faces, tokens: t,
+      child: SizedBox(width: 492, child: ConversationBand(talk: talk, portraits: faces, tokens: t, tvMode: tvMode,
         onAdvance: () => calls.add('on'), onChoose: (row) => calls.add('choose $row'),
         onNudge: (row, dir) => calls.add('nudge $row:$dir')))))));
   }
@@ -59,6 +60,20 @@ void main() {
     expect(find.byKey(const ValueKey('nudge-0-1')), findsNothing, reason: 'a row with no number has no − or +');
     expect(find.text('4g each'), findsOneWidget);
     expect(find.text('▶'), findsOneWidget);
+  });
+
+  testWidgets('the TV remote advances speech and chooses a focused answer', (tester) async {
+    await band(tester, shelf(3, atChoices: false), tvMode: true);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    expect(calls, ['on']);
+
+    await band(tester, shelf(3), tvMode: true);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.gameButtonA);
+    expect(calls, ['choose 2']);
   });
 
   testWidgets('a seventeen-row shelf scrolls under the words without pushing them away', (tester) async {

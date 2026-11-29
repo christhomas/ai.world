@@ -23,6 +23,7 @@ import 'screens/saved_games.dart';
 import 'screens/pack_page.dart';
 import 'native_world_renderer.dart';
 import 'scene_frame.dart';
+import 'shell/gamepad_controls.dart';
 import 'shell/input_owner.dart';
 import 'shell/ledger_action_card.dart';
 import 'shell/ledger_shell.dart';
@@ -74,6 +75,16 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
   String? _trouble;
   late final InputOwnerController _input = InputOwnerController((value) => _session?.hold(value));
   late final LedgerController _ledger = LedgerController(_input)..addListener(_keepTheme)..addListener(_forgetFocus);
+  late final _gamepad = GamepadControls(
+    input: _input,
+    playing: () => _phase == _Phase.playing,
+    canGoBack: () => _phase == _Phase.playing || _browsing || _joining,
+    onTv: () => setState(() {}),
+    interact: () => unawaited(_session?.act('interact')),
+    attack: () => unawaited(_session?.act('attack')),
+    openBook: _ledger.open,
+    back: _back,
+  );
   Widget? _world;
   /// The world view moves from the opening screen into the shell once the game is playing. A plain
   /// key cannot carry it between parents: the view, its renderer and the native texture were thrown
@@ -88,6 +99,7 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _gamepad.attach();
     unawaited(_openSettings());
   }
 
@@ -274,6 +286,7 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
 
   Future<void> _leave() async {
     final session = _session;
+    _gamepad.reset();
     _ledger.close();
     // closing begins before the world view goes, so the session knows a frame it is still drawing
     // into that view's renderer was left behind rather than failed (journey_test, 2026-10-17)
@@ -298,11 +311,28 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
     setState(() => _framing = false);
   }
 
+  void _back() {
+    if (ModalRoute.of(context)?.isCurrent == false) {
+      unawaited(Navigator.of(context).maybePop());
+    } else if (_phase == _Phase.title) {
+      setState(() { _browsing = false; _joining = false; });
+    } else if (_framing) {
+      _closePhoto();
+    } else if (_input.owner == InputOwner.typing) {
+      _ledger.finishTyping();
+    } else if (_ledger.route != null) {
+      _ledger.back();
+    } else if (_input.acceptsWorld && _phase == _Phase.playing) {
+      _ledger.open('options');
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final session = _session;
-    if (session == null) return;
     final active = state == AppLifecycleState.resumed;
+    if (!active) _gamepad.reset();
+    if (session == null) return;
     unawaited(session.lifecycle(active).catchError((Object _) {}));
     // going away is when a phone may stop the app without asking, so the game is kept as it goes
     if (state == AppLifecycleState.paused) unawaited(session.save().catchError((Object _) {}));
@@ -311,13 +341,20 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _gamepad.dispose();
     unawaited(_session?.close());
     _invite.dispose();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => PopScope(
+    canPop: !_gamepad.isTv || _phase == _Phase.title && !_browsing && !_joining,
+    onPopInvokedWithResult: (didPop, _) { if (!didPop) _back(); },
+    child: _screen(context),
+  );
+
+  Widget _screen(BuildContext context) {
     final t = LedgerTokens.all[_ledger.theme]!;
     if (_phase == _Phase.title) return _title(t);
     final session = _session;
@@ -363,6 +400,7 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
           ],
         ]),
         controller: _ledger,
+        tvMode: _gamepad.isTv,
         photo: _framing ? PhotoControls(tokens: t, snapshot: session.snapshot, close: _closePhoto,
           isCurrent: () => _framing && identical(_session, session)) : null,
         typingBuilder: (context) => ConsolePage(lines: (hud['chat'] as List? ?? const []).cast<Map>(), tokens: t,
@@ -392,6 +430,7 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
         bearings: _trouble ?? '${hero['gold'] ?? 0} GOLD',
         message: _trouble ?? '',
         conversation: talk == null ? null : ConversationBand(talk: Map<String, dynamic>.from(talk), portraits: session.portraits, tokens: t,
+          tvMode: _gamepad.isTv,
           onAdvance: () => unawaited(session.act('interact')),
           onChoose: (row) => unawaited(session.act('choose', target: '$row')),
           onNudge: (row, dir) => unawaited(session.act('nudge', target: '$row:$dir'))),
@@ -424,8 +463,8 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
     child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
       Text('AI WORLD', style: t.face(27, t.ink, weight: FontWeight.w500, spacing: 10)),
       const SizedBox(height: 24),
-      if (last != null) _titleButton('Continue', t, () => _open(last), const ValueKey('continue')),
-      _titleButton('New game', t, _root == null ? null : _newGame, const ValueKey('new-game')),
+      if (last != null) _titleButton('Continue', t, () => _open(last), const ValueKey('continue'), autofocus: _gamepad.isTv),
+      _titleButton('New game', t, _root == null ? null : _newGame, const ValueKey('new-game'), autofocus: _gamepad.isTv && last == null),
       if (kept > 0) _titleButton('Saved games', t, () => setState(() { _browsing = true; _exported = null; }), const ValueKey('saved-games')),
       _titleButton('Import a game', t, _games == null ? null : () => unawaited(_import()), const ValueKey('import-game')),
       if (!_joining) _titleButton('Join a world', t, _root == null ? null : () => setState(() => _joining = true), const ValueKey('join'))
@@ -441,9 +480,11 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
         child: Text(_trouble!, key: const ValueKey('title-note'), style: t.numbers(11, t.dim, spacing: 0))),
     ])))));
 
-  Widget _titleButton(String label, LedgerTokens t, VoidCallback? onPressed, Key key) => Padding(
+  Widget _titleButton(String label, LedgerTokens t, VoidCallback? onPressed, Key key, {bool autofocus = false}) => Padding(
     padding: const EdgeInsets.only(bottom: 8),
-    child: SizedBox(key: key, width: 240, height: 44, child: TextButton(onPressed: onPressed,
-      style: TextButton.styleFrom(backgroundColor: t.action, foregroundColor: t.actionInk, shape: const RoundedRectangleBorder()),
+    child: SizedBox(key: key, width: 240, height: 44, child: TextButton(onPressed: onPressed, autofocus: autofocus && onPressed != null,
+      style: TextButton.styleFrom(backgroundColor: t.action, foregroundColor: t.actionInk, shape: const RoundedRectangleBorder()).copyWith(
+        side: _gamepad.isTv ? WidgetStateProperty.resolveWith((states) =>
+          states.contains(WidgetState.focused) ? BorderSide(color: t.ink, width: 3) : BorderSide.none) : null),
       child: Text(label.toUpperCase(), style: t.numbers(12.5, t.actionInk, spacing: 2)))));
 }

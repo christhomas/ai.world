@@ -43,13 +43,14 @@ class PortraitPainter extends CustomPainter {
 /// conversations in `src/game/interact`; the rows, prices and what a row does are the game's.
 class ConversationBand extends StatelessWidget {
   const ConversationBand({super.key, required this.talk, required this.portraits, required this.tokens,
-    required this.onAdvance, required this.onChoose, required this.onNudge});
+    required this.onAdvance, required this.onChoose, required this.onNudge, this.tvMode = false});
   /// The engine's `conversation` model.
   final Map<String, dynamic> talk;
   /// Every face the engine has sent this session, by key.
   final Map<String, Map<String, dynamic>> portraits;
   final LedgerTokens tokens;
   final VoidCallback onAdvance;
+  final bool tvMode;
   final ValueChanged<int> onChoose;
   final void Function(int row, int dir) onNudge;
 
@@ -77,9 +78,12 @@ class ConversationBand extends StatelessWidget {
     final waiting = talk['waiting'] as String?;
     final speaker = '${talk['speaker'] ?? ''}';
     final lit = (talk['choice'] as num?)?.toInt() ?? 0;
+    final showChoices = talk['atChoices'] == true && choices.isNotEmpty;
     final speech = Semantics(button: true, label: '$speaker says: $shown. Tap to go on', excludeSemantics: true, onTap: onAdvance,
-      child: GestureDetector(key: const ValueKey('talk-on'), behavior: HitTestBehavior.opaque, onTap: onAdvance,
-        child: DecoratedBox(
+      child: Material(type: MaterialType.transparency, child: InkWell(
+        key: const ValueKey('talk-on'), onTap: onAdvance, autofocus: tvMode && !showChoices,
+        canRequestFocus: tvMode && !showChoices, focusColor: const Color(0x66ffdf75),
+        child: Ink(
           decoration: const BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [glass, glassDeep])),
           child: Padding(padding: const EdgeInsets.all(10), child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
             // the mouth moves while the words are still arriving, as the page's does
@@ -99,11 +103,11 @@ class ConversationBand extends StatelessWidget {
               // whoever is not talking steps back
               _face(talk['heroFace'] as String?, '', back: true),
             ],
-          ])))));
-    if (talk['atChoices'] != true || choices.isEmpty) return speech;
+          ]))))));
+    if (!showChoices) return speech;
     return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       speech,
-      ConstrainedBox(constraints: const BoxConstraints(maxHeight: 44 * 4.5), child: ColoredBox(color: t.page, child: ListView(
+      ConstrainedBox(constraints: const BoxConstraints(maxHeight: 44 * 4.5), child: Material(color: t.page, child: ListView(
         shrinkWrap: true, padding: const EdgeInsets.only(right: 12),
         children: [for (var i = 0; i < choices.length; i++) _row(i, Map<String, dynamic>.from(choices[i]), i == lit)]))),
     ]);
@@ -120,7 +124,8 @@ class ConversationBand extends StatelessWidget {
       child: Row(children: [
         Expanded(child: Semantics(button: true, label: '${choice['label']}${note == null ? '' : ', $note'}', excludeSemantics: true,
           onTap: () => onChoose(i),
-          child: InkWell(key: ValueKey('choice-$i'), onTap: () => onChoose(i), child: Padding(padding: const EdgeInsets.only(left: 12),
+          child: InkWell(key: ValueKey('choice-$i'), onTap: () => onChoose(i),
+            autofocus: tvMode && lit, focusColor: const Color(0x66d49730), child: Padding(padding: const EdgeInsets.only(left: 12),
             child: Row(children: [
               SizedBox(width: 14, child: Text(lit ? '▶' : '', style: t.numbers(10, t.pageInk, spacing: 0))),
               Flexible(flex: 3, child: Text('${choice['label']}', maxLines: 1, overflow: TextOverflow.ellipsis, style: t.face(14.5, t.pageInk))),
