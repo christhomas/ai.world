@@ -144,7 +144,7 @@ class GameSession {
   static Future<GameSession> open(GameSlot slot, {required Directory root, required Size viewport,
       FlutterFramePipeline? pipeline, MethodChannel? channel, AssetBundle? assets,
       ParcelSocketFactory sockets = nativeParcelSocket, SoundOutput? sound, DescribeWorld? describe,
-      bool deferMapPicture = false}) async {
+      bool deferMapPicture = false, String? remoteUrl, String? remoteToken}) async {
     // a named world is asked about every time, as the page asks on every visit: it may have been
     // authored since, and what it was authored with is what the ground is grown from
     Map<String, dynamic>? invite;
@@ -173,7 +173,7 @@ class GameSession {
       'server': ?slot.server,
       'invite': ?invite,
       if (deferMapPicture) 'deferMapPicture': true,
-    }, channel: channel, assets: assets);
+    }, channel: channel, assets: assets, remoteUrl: remoteUrl, remoteToken: remoteToken);
     final session = GameSession._(slot, engine, saves, world, records, pipeline, sockets, sound ?? NativeSound());
     if (deferMapPicture) session._sinceScene = session.sceneEvery - 1;
     final created = opening.elapsedMilliseconds;

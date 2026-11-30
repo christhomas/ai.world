@@ -19,9 +19,17 @@ While somebody talks the world's controls are parked, as they are on the page.
 
 ## Android TV controls
 
-Install the Android APK and open **AI World** from the TV launcher. New Game runs locally on the
-TV. Continue and Saved Games use the TV's own saves. Join a World takes a shared-world invite.
+Install a TV build configured for a game host and open **AI World** from the TV launcher.
+The host runs the game and terrain jobs. The TV draws the scene and sends controller input.
+Continue and Saved Games keep checkpoints on the TV. Join a World takes a shared-world invite.
 OpenGL ES 2.0 TVs use a smaller world render target with simpler lighting and water.
+
+For a direct development install, build the engine bundles with `node tools/mobile/build-engine.mjs`
+and run `node tools/mobile/serve-tv.mjs` on the host with `TV_GAME_TOKEN` set privately. The service
+binds to loopback and defaults to port 8792. Use `adb reverse tcp:8792 tcp:8792` over the selected
+development connection. Build the APK with `--dart-define-from-file` pointing to a private JSON
+file containing `TV_GAME_HOST` (`ws://127.0.0.1:8792/game` for the development tunnel) and
+`TV_GAME_TOKEN`. Android TV requires a host connection. Phone and tablet builds still run locally.
 
 Pair a Bluetooth controller in Android TV's accessory settings. A phone joystick app can use
 the same controls if it pairs as a standard Bluetooth HID gamepad and sends Android gamepad

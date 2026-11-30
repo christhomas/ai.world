@@ -43,11 +43,14 @@ enum _Phase { title, opening, playing }
 /// behind the Ledger shell. This is the one owner of the world view, the session, the controls and
 /// the routes; screens register pages with it rather than building their own.
 class AppShell extends StatefulWidget {
-  const AppShell({super.key, this.storageRoot, this.engineChannel, this.assets, this.describeWorld, this.shareFile, this.pickFile});
+  const AppShell({super.key, this.storageRoot, this.engineChannel, this.assets, this.describeWorld, this.shareFile, this.pickFile,
+    this.tvGameHost, this.tvGameToken});
   /// App-private storage; the native host's when not given.
   final Directory? storageRoot;
   final MethodChannel? engineChannel;
   final AssetBundle? assets;
+  final String? tvGameHost;
+  final String? tvGameToken;
   /// How a named world's server is asked what it is; over https when not given.
   final DescribeWorld? describeWorld;
   /// Where an exported game goes, and where an imported one comes from: the OS share sheet and
@@ -292,7 +295,8 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
       final size = MediaQuery.sizeOf(context);
       final session = await GameSession.open(slot, root: _root!, viewport: size,
         pipeline: FlutterFramePipeline(renderer), channel: widget.engineChannel, assets: widget.assets,
-        describe: widget.describeWorld, deferMapPicture: _gamepad.isTv);
+        describe: widget.describeWorld, deferMapPicture: _gamepad.isTv,
+        remoteUrl: _gamepad.isTv ? widget.tvGameHost : null, remoteToken: widget.tvGameToken);
       if (!mounted || !identical(_opening, opening)) { await session.close(); return; }
       session.trouble.addListener(() => setState(() => _trouble = session.trouble.value));
       // a conversation parks the world's controls, as the game does on the page
