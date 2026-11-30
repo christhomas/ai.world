@@ -3,7 +3,7 @@ import { Worker, isMainThread, parentPort, workerData } from 'node:worker_thread
 import { runInNewContext } from 'node:vm';
 import { randomUUID } from 'node:crypto';
 
-if (!isMainThread) {
+if (!isMainThread && workerData?.kind === 'game-jobs') {
   const bare = { crypto: { randomUUID } };
   runInNewContext(workerData.source, bare, { timeout: 120000 });
   runInNewContext("globalThis.engine = AiWorldJobEngine.create('bare-jobs')", bare);
@@ -15,7 +15,7 @@ if (!isMainThread) {
 }
 
 export async function jobThread(source) {
-  const worker = new Worker(new URL(import.meta.url), { workerData: { source } });
+  const worker = new Worker(new URL(import.meta.url), { workerData: { kind: 'game-jobs', source } });
   let failure;
   let inbox = [];
   const meshes = new Set();

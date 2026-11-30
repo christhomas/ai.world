@@ -72,7 +72,10 @@ if (!isMainThread) {
       if (Buffer.byteLength(text) > MAX_WIRE) { socket.close(1009, 'Scene reply too large'); return; }
       socket.send(text);
     });
-    worker.on('error', () => socket.close(1011, 'Game engine stopped'));
+    worker.on('error', (error) => {
+      console.error(`TV game worker stopped: ${error.name}`);
+      socket.close(1011, 'Game engine stopped');
+    });
     socket.on('error', () => socket.terminate());
     socket.on('close', () => {
       active = false;
