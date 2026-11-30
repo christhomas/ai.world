@@ -65,6 +65,7 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
       }
       if (mounted) throw StateError('The video connection closed');
     } catch (error) {
+      debugPrint('TV video stopped: $error');
       if (mounted) setState(() { _failed = true; _status = 'AI World stream stopped. Press OK to reconnect.'; });
     } finally {
       await _socket?.close();
