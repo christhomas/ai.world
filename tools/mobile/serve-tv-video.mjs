@@ -74,6 +74,7 @@ async function startCapture() {
   });
   await page.waitForFunction(() => document.querySelector('#gameContainer canvas') && document.querySelector('#loading').style.display === 'none',
     null, { timeout: 65_000 });
+  await page.addStyleTag({ content: 'html { filter: saturate(1.18) contrast(1.06); }' });
   console.log('The offscreen game is drawing');
   const cdp = await page.context().newCDPSession(page);
   const endpoint = `ws://127.0.0.1:${port}${producerPath}`;
@@ -81,7 +82,7 @@ async function startCapture() {
     awaitPromise: true, userGesture: true, returnByValue: true,
     expression: `(async (endpoint) => {
       const capture = await navigator.mediaDevices.getDisplayMedia({preferCurrentTab:true, audio:false,
-        video:{displaySurface:'browser',width:innerWidth,height:innerHeight,frameRate:{ideal:33,max:33}}});
+        video:{displaySurface:'browser',width:innerWidth,height:innerHeight,frameRate:{ideal:35,max:35}}});
       const track = capture.getVideoTracks()[0];
       if (track.getSettings().displaySurface !== 'browser') {
         track.stop();
@@ -96,7 +97,7 @@ async function startCapture() {
         chunk.copyTo(bytes);
         socket.send(bytes);
       }, error(){socket.close();}});
-      encoder.configure({codec:'avc1.42001f',width:innerWidth,height:innerHeight,framerate:33,bitrate:2500000,
+      encoder.configure({codec:'avc1.42001f',width:innerWidth,height:innerHeight,framerate:35,bitrate:2500000,
         avc:{format:'annexb'},latencyMode:'realtime'});
       let sent = 0;
       (async () => {
@@ -105,7 +106,7 @@ async function startCapture() {
             const {value,done} = await reader.read();
             if (done) break;
             if (encoder.encodeQueueSize < 3 && socket.bufferedAmount < 524288) {
-              encoder.encode(value,{keyFrame:sent++%33===0});
+              encoder.encode(value,{keyFrame:sent++%35===0});
             }
             value.close();
           }

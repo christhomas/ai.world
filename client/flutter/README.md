@@ -31,6 +31,15 @@ development connection. Build the APK with `--dart-define-from-file` pointing to
 file containing `TV_GAME_HOST` (`ws://127.0.0.1:8792/game` for the development tunnel) and
 `TV_GAME_TOKEN`. Android TV requires a host connection. Phone and tablet builds still run locally.
 
+For hardware video playtests, run `node tools/mobile/serve-tv-video.mjs` on the Ryzen with its
+render device available to Chromium. Set `TV_GAME_TOKEN` privately and set
+`PLAYWRIGHT_CHROMIUM_EXECUTABLE` if using a custom browser. The stream listens on loopback port 8794.
+Forward that port for development and set `TV_VIDEO_HOST` to `ws://127.0.0.1:8794/video` in the APK's
+private build configuration. This build streams a 960×540 demo world with its HUD. It uses a fresh
+browser session for each connection. Audio and the app's saved games are outside this playtest path.
+Run `node tools/mobile/measure-tv-video.mjs` against the service with the same token to drive the
+game offscreen and check the decoded frame rate against 30 FPS.
+
 Pair a Bluetooth controller in Android TV's accessory settings. A phone joystick app can use
 the same controls if it pairs as a standard Bluetooth HID gamepad and sends Android gamepad
 buttons and joystick axes.
