@@ -311,6 +311,8 @@ export function create(session: string, optionsText: string): { request(text: st
               const row = Number(target);
               if (!Number.isSafeInteger(row) || !host.conversation.isOpen) throw new Error('Nothing to choose from');
               host.conversation.choose(row);
+            } else if (action === 'dismissDialogue') {
+              if (host.conversation.isOpen) host.conversation.close();
             } else if (action === 'nudge') {
               // `row:dir`, the − or + on a row that carries a number
               const [row, dir] = String(target).split(':').map(Number);

@@ -1,5 +1,6 @@
 package world.ai.ai_world_flutter
 
+import android.app.ActivityManager
 import android.content.Intent
 import android.view.MotionEvent
 import io.flutter.embedding.android.FlutterActivity
@@ -15,7 +16,9 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         gamepadBridge = GamepadBridge(this, flutterEngine.dartExecutor.binaryMessenger)
-        rendererBridge = WorldRendererBridge(flutterEngine.renderer, flutterEngine.dartExecutor.binaryMessenger)
+        val graphics = (getSystemService(ACTIVITY_SERVICE) as ActivityManager).deviceConfigurationInfo
+        rendererBridge = WorldRendererBridge(flutterEngine.renderer, flutterEngine.dartExecutor.binaryMessenger,
+            graphics.reqGlEsVersion >= 0x00030000)
         stateEngineBridge = StateEngineBridge(flutterEngine.dartExecutor.binaryMessenger, applicationContext)
         soundBridge = SoundBridge(flutterEngine.dartExecutor.binaryMessenger)
         photoShareBridge = PhotoShareBridge(this, flutterEngine.dartExecutor.binaryMessenger)

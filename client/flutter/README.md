@@ -21,6 +21,7 @@ While somebody talks the world's controls are parked, as they are on the page.
 
 Install the Android APK and open **AI World** from the TV launcher. New Game runs locally on the
 TV. Continue and Saved Games use the TV's own saves. Join a World takes a shared-world invite.
+OpenGL ES 2.0 TVs use a smaller world render target with simpler lighting and water.
 
 Pair a Bluetooth controller in Android TV's accessory settings. A phone joystick app can use
 the same controls if it pairs as a standard Bluetooth HID gamepad and sends Android gamepad
@@ -34,7 +35,8 @@ buttons and joystick axes.
 | X | Attack |
 | Hold LB / RB | Guard / run |
 | Y / Select | Pack / map |
-| Start or remote Back | Options |
+| Start or remote Menu | Options |
+| Remote Back | Go back a screen, save and leave the world, or return to the TV launcher from the title |
 | B or remote Back in a book | Go back |
 
 Use the D-pad or left stick to move focus in menus, and A or remote OK to select.

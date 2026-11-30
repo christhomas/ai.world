@@ -203,8 +203,9 @@ final class NativeWorldRenderer {
 
 /// Sizes the native render target to physical pixels while leaving all HUD layout in Flutter.
 final class NativeWorldView extends StatefulWidget {
-  const NativeWorldView({super.key, required this.onCreated});
+  const NativeWorldView({super.key, required this.onCreated, this.onError});
   final FutureOr<void> Function(NativeWorldRenderer renderer) onCreated;
+  final ValueChanged<Object>? onError;
 
   @override
   State<NativeWorldView> createState() => _NativeWorldViewState();
@@ -277,6 +278,10 @@ final class _NativeWorldViewState extends State<NativeWorldView> {
       }
     } catch (error, stack) {
       if (mounted && !_retired) {
+        if (widget.onError case final report?) {
+          report(error);
+          return;
+        }
         FlutterError.reportError(FlutterErrorDetails(
           exception: error,
           stack: stack,

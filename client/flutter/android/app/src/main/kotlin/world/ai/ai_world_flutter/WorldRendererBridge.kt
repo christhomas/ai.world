@@ -28,6 +28,7 @@ import kotlin.math.sin
 class WorldRendererBridge(
     private val textures: TextureRegistry,
     messenger: BinaryMessenger,
+    private val gles3: Boolean,
 ) : MethodChannel.MethodCallHandler {
     private val channel = MethodChannel(messenger, "world.ai/renderer")
     private val renderers = mutableMapOf<Long, GLWorldRenderer>()
@@ -44,7 +45,7 @@ class WorldRendererBridge(
                     val entry = textures.createSurfaceTexture()
                     try {
                         entry.surfaceTexture().setDefaultBufferSize(width, height)
-                        renderers[entry.id()] = GLWorldRenderer(entry, width, height)
+                        renderers[entry.id()] = GLWorldRenderer(entry, width, height, gles3)
                         result.success(entry.id())
                     } catch (failure: Throwable) {
                         entry.release()
@@ -116,6 +117,7 @@ class WorldRendererBridge(
                 else -> result.notImplemented()
             }
         } catch (failure: Throwable) {
+            android.util.Log.e("AIWorldRenderer", "Renderer request ${call.method} failed", failure)
             result.error("renderer", failure.message, null)
         }
     }
@@ -160,7 +162,8 @@ private data class Mesh(val vertices: FloatArray, val indices: IntArray,
     val castShadow: Boolean, val receiveShadow: Boolean, val opacity: Float, val emissive: FloatArray,
     val blend: String, val depthWrite: Boolean, val depthTest: Boolean, val doubleSided: Boolean, val backSide: Boolean,
     val renderOrder: Int, val transparent: Boolean)
-private data class GpuMesh(val vertex: Int, val index: Int, val count: Int,
+private data class GpuPart(val vertex: Int, val index: Int, val count: Int)
+private data class GpuMesh(val parts: List<GpuPart>,
     val castShadow: Boolean, val receiveShadow: Boolean, val opacity: Float, val emissive: FloatArray,
     val blend: String, val depthWrite: Boolean, val depthTest: Boolean, val doubleSided: Boolean, val backSide: Boolean,
     val renderOrder: Int, val transparent: Boolean, val center: FloatArray)
@@ -194,6 +197,7 @@ private class GLWorldRenderer(
     private val entry: TextureRegistry.SurfaceTextureEntry,
     width: Int,
     height: Int,
+    private val gles3: Boolean,
 ) {
     private val thread = HandlerThread("ai-world-gles-${entry.id()}").apply { start() }
     private val handler = Handler(thread.looper)
@@ -287,9 +291,7 @@ private class GLWorldRenderer(
     }
 
     fun resize(width: Int, height: Int) = post {
-        viewportWidth = width.coerceIn(1, 4096)
-        viewportHeight = height.coerceIn(1, 4096)
-        entry.surfaceTexture().setDefaultBufferSize(viewportWidth, viewportHeight)
+        sizeSurface(width, height)
     }
     fun putMesh(id: String, mesh: Mesh) = post { pending[id] = mesh }
 
@@ -302,7 +304,7 @@ private class GLWorldRenderer(
                 sceneValid = false
                 if (full) {
                     pending.clear()
-                    gpu.values.forEach { GLES30.glDeleteBuffers(2, intArrayOf(it.vertex, it.index), 0) }
+                    gpu.values.forEach(::deleteMesh)
                     gpu.clear()
                 }
                 removed.forEach(::removeMesh)
@@ -319,7 +321,7 @@ private class GLWorldRenderer(
     }
     fun removeMesh(id: String) = post {
         pending.remove(id)
-        gpu.remove(id)?.let { GLES30.glDeleteBuffers(2, intArrayOf(it.vertex, it.index), 0) }
+        gpu.remove(id)?.let(::deleteMesh)
     }
     fun camera(x: Float, y: Float, z: Float, yaw: Float, pitch: Float, zoom: Float) = post {
         sceneProjection = null; sceneWorld = null; sceneRenderTimeSeconds = null; shadowCamera = null
@@ -395,7 +397,7 @@ private class GLWorldRenderer(
         } else fogRange = floatArrayOf(0f, 0f)
         val samples = coast?.get("values") as? ByteArray
         val size = (coast?.get("size") as? Number)?.toInt() ?: 0
-        if (samples != null && size > 0 && samples.size == size * size) {
+        if (gles3 && samples != null && size > 0 && samples.size == size * size) {
             if (coastTexture == 0) {
                 val names = IntArray(1); GLES30.glGenTextures(1, names, 0); coastTexture = names[0]
             }
@@ -431,7 +433,15 @@ private class GLWorldRenderer(
         else handler.post { changed = true; block() }
     }
 
+    private fun sizeSurface(width: Int, height: Int) {
+        val scale = if (gles3) 1f else minOf(1f, 960f / maxOf(width, height, 1))
+        viewportWidth = (width * scale).toInt().coerceIn(1, 4096)
+        viewportHeight = (height * scale).toInt().coerceIn(1, 4096)
+        entry.surfaceTexture().setDefaultBufferSize(viewportWidth, viewportHeight)
+    }
+
     private fun initialize() {
+        sizeSurface(viewportWidth, viewportHeight)
         display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         check(display != EGL14.EGL_NO_DISPLAY) { "No EGL display" }
         check(EGL14.eglInitialize(display, IntArray(2), 0, IntArray(2), 0)) { "EGL initialization failed" }
@@ -439,19 +449,23 @@ private class GLWorldRenderer(
         val count = IntArray(1)
         val attributes = intArrayOf(
             EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
-            EGL14.EGL_DEPTH_SIZE, 24, EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR, EGL14.EGL_NONE,
+            EGL14.EGL_DEPTH_SIZE, if (gles3) 24 else 16, EGL14.EGL_RENDERABLE_TYPE,
+            if (gles3) EGLExt.EGL_OPENGL_ES3_BIT_KHR else EGL14.EGL_OPENGL_ES2_BIT, EGL14.EGL_NONE,
         )
-        check(EGL14.eglChooseConfig(display, attributes, 0, configs, 0, 1, count, 0) && count[0] > 0) { "No GLES3 EGL configuration" }
-        context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0)
-        check(context != EGL14.EGL_NO_CONTEXT) { "Could not create GLES3 context" }
+        check(EGL14.eglChooseConfig(display, attributes, 0, configs, 0, 1, count, 0) && count[0] > 0) { "No compatible OpenGL ES configuration" }
+        context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, if (gles3) 3 else 2, EGL14.EGL_NONE), 0)
+        check(context != EGL14.EGL_NO_CONTEXT) { "Could not create OpenGL ES context" }
         eglSurface = EGL14.eglCreateWindowSurface(display, configs[0], surface, intArrayOf(EGL14.EGL_NONE), 0)
         check(eglSurface != EGL14.EGL_NO_SURFACE) { "Could not create EGL window surface" }
         check(EGL14.eglMakeCurrent(display, eglSurface, eglSurface, context)) { "Could not bind GLES surface" }
         // src/render/scene.ts leaves WebGLRenderer at sRGB output and NoToneMapping. This plain
         // target takes the shader's sRGB values; blending happens after that encode, as on the web.
-        program = link(VERTEX_SHADER, FRAGMENT_SHADER)
-        shadowProgram = link(SHADOW_VERTEX_SHADER, SHADOW_FRAGMENT_SHADER)
-        createShadowTarget()
+        program = if (gles3) link(VERTEX_SHADER, FRAGMENT_SHADER) else link(legacyVertexShader(ANIMATION), LEGACY_FRAGMENT_SHADER)
+        if (gles3) {
+            shadowProgram = link(SHADOW_VERTEX_SHADER, SHADOW_FRAGMENT_SHADER)
+            createShadowTarget()
+        }
+        android.util.Log.i("AIWorldRenderer", "World renderer initialized with OpenGL ES ${if (gles3) 3 else 2}")
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
         GLES30.glEnable(GLES30.GL_CULL_FACE)
     }
@@ -475,22 +489,39 @@ private class GLWorldRenderer(
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
     }
 
+    private fun deleteMesh(mesh: GpuMesh) {
+        mesh.parts.forEach { GLES30.glDeleteBuffers(2, intArrayOf(it.vertex, it.index), 0) }
+    }
+
+    private fun uploadPart(vertices: FloatArray, indices: java.nio.Buffer, count: Int): GpuPart {
+        val names = IntArray(2)
+        GLES30.glGenBuffers(2, names, 0)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, names[0])
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vertices.size * 4, vertices.buffer(), GLES30.GL_STATIC_DRAW)
+        GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, names[1])
+        GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, count * if (gles3) 4 else 2, indices, GLES30.GL_STATIC_DRAW)
+        return GpuPart(names[0], names[1], count)
+    }
+
     private fun upload() {
         pending.forEach { (id, mesh) ->
-            gpu.remove(id)?.let { GLES30.glDeleteBuffers(2, intArrayOf(it.vertex, it.index), 0) }
-            val names = IntArray(2); GLES30.glGenBuffers(2, names, 0)
-            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, names[0])
-            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, mesh.vertices.size * 4, mesh.vertices.buffer(), GLES30.GL_STATIC_DRAW)
-            GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, names[1])
-            GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, mesh.indices.size * 4, mesh.indices.buffer(), GLES30.GL_STATIC_DRAW)
+            gpu.remove(id)?.let(::deleteMesh)
+            val parts = if (gles3) {
+                listOf(uploadPart(mesh.vertices, mesh.indices.buffer(), mesh.indices.size))
+            } else {
+                legacyMeshParts(mesh.vertices, mesh.indices).map { part ->
+                    val buffer = ByteBuffer.allocateDirect(part.indices.size * 2).order(ByteOrder.nativeOrder()).asShortBuffer()
+                    buffer.put(part.indices).position(0)
+                    uploadPart(part.vertices, buffer, part.indices.size)
+                }
+            }
             val stride = 16
             val count = mesh.vertices.size / stride
             val center = FloatArray(3)
             for (vertex in 0 until count) for (axis in 0..2) center[axis] += mesh.vertices[vertex * stride + axis]
             if (count > 0) for (axis in 0..2) center[axis] /= count
-            gpu[id] = GpuMesh(names[0], names[1], mesh.indices.size,
-                mesh.castShadow, mesh.receiveShadow, mesh.opacity, mesh.emissive, mesh.blend, mesh.depthWrite, mesh.depthTest, mesh.doubleSided, mesh.backSide,
-                mesh.renderOrder, mesh.transparent, center)
+            gpu[id] = GpuMesh(parts, mesh.castShadow, mesh.receiveShadow, mesh.opacity, mesh.emissive, mesh.blend,
+                mesh.depthWrite, mesh.depthTest, mesh.doubleSided, mesh.backSide, mesh.renderOrder, mesh.transparent, center)
         }
         pending.clear()
     }
@@ -512,7 +543,7 @@ private class GLWorldRenderer(
         changed = false
         val now = sceneRenderTimeSeconds ?: (System.nanoTime() / 1_000_000_000.0).toFloat()
         val matrices = matrices()
-        if (sunCastsShadow) drawShadow(matrices.second, now)
+        if (gles3 && sunCastsShadow) drawShadow(matrices.second, now)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
         // the hex as it stands, as three.js clears a default framebuffer in its output colour space
@@ -530,8 +561,9 @@ private class GLWorldRenderer(
         GLES30.glUniform3fv(GLES30.glGetUniformLocation(program, "uGround"), 1, groundLight, 0)
         GLES30.glUniform4fv(GLES30.glGetUniformLocation(program, "uSunDirections[0]"), DIRECTIONAL_LIGHTS, sunDirections, 0)
         GLES30.glUniform4fv(GLES30.glGetUniformLocation(program, "uSunColours[0]"), DIRECTIONAL_LIGHTS, sunColours, 0)
-        GLES30.glUniform4fv(GLES30.glGetUniformLocation(program, "uPointPositions[0]"), 16, pointPositions, 0)
-        GLES30.glUniform4fv(GLES30.glGetUniformLocation(program, "uPointColours[0]"), 16, pointColours, 0)
+        val pointCount = if (gles3) 16 else 4
+        GLES30.glUniform4fv(GLES30.glGetUniformLocation(program, "uPointPositions[0]"), pointCount, pointPositions, 0)
+        GLES30.glUniform4fv(GLES30.glGetUniformLocation(program, "uPointColours[0]"), pointCount, pointColours, 0)
         GLES30.glUniform3fv(GLES30.glGetUniformLocation(program, "uCameraPos"), 1, sceneWorld?.copyOfRange(12, 15) ?: floatArrayOf(0f, 0f, 0f), 0)
         GLES30.glUniform3fv(GLES30.glGetUniformLocation(program, "uFogColour"), 1, fogColour, 0)
         GLES30.glUniform2fv(GLES30.glGetUniformLocation(program, "uFogRange"), 1, fogRange, 0)
@@ -627,18 +659,20 @@ private class GLWorldRenderer(
                     if (mesh.receiveShadow && sunCastsShadow) 1f else 0f)
                 GLES30.glUniform1f(GLES30.glGetUniformLocation(activeProgram, "uDoubleSided"), if (mesh.doubleSided) 1f else 0f)
             }
-            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, mesh.vertex)
-            GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, mesh.index)
-            val stride = 16 * 4
-            attribute(activeProgram, "aPosition", 3, stride, 0)
-            attribute(activeProgram, "aNormal", 3, stride, 3 * 4)
-            attribute(activeProgram, "aColor", 3, stride, 6 * 4)
-            attribute(activeProgram, "aMaterial", 1, stride, 9 * 4)
-            attribute(activeProgram, "aJoint", 1, stride, 10 * 4)
-            attribute(activeProgram, "aPivot", 3, stride, 11 * 4)
-            attribute(activeProgram, "aFlow", 1, stride, 14 * 4)
-            attribute(activeProgram, "aSea", 1, stride, 15 * 4)
-            GLES30.glDrawElements(GLES30.GL_TRIANGLES, mesh.count, GLES30.GL_UNSIGNED_INT, 0)
+            mesh.parts.forEach { part ->
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, part.vertex)
+                GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, part.index)
+                val stride = 16 * 4
+                attribute(activeProgram, "aPosition", 3, stride, 0)
+                attribute(activeProgram, "aNormal", 3, stride, 3 * 4)
+                attribute(activeProgram, "aColor", 3, stride, 6 * 4)
+                attribute(activeProgram, "aMaterial", 1, stride, 9 * 4)
+                attribute(activeProgram, "aJoint", 1, stride, 10 * 4)
+                attribute(activeProgram, "aPivot", 3, stride, 11 * 4)
+                attribute(activeProgram, "aFlow", 1, stride, 14 * 4)
+                attribute(activeProgram, "aSea", 1, stride, 15 * 4)
+                GLES30.glDrawElements(GLES30.GL_TRIANGLES, part.count, if (gles3) GLES30.GL_UNSIGNED_INT else GLES30.GL_UNSIGNED_SHORT, 0)
+            }
         }
         if (!shadow) { GLES30.glDepthMask(true); GLES30.glDisable(GLES30.GL_BLEND); GLES30.glEnable(GLES30.GL_DEPTH_TEST) }
         GLES30.glEnable(GLES30.GL_CULL_FACE)
@@ -710,7 +744,7 @@ private class GLWorldRenderer(
         val hasSurface = eglSurface != EGL14.EGL_NO_SURFACE
         if (hasDisplay && hasContext && hasSurface) {
             EGL14.eglMakeCurrent(display, eglSurface, eglSurface, context)
-            gpu.values.forEach { GLES30.glDeleteBuffers(2, intArrayOf(it.vertex, it.index), 0) }
+            gpu.values.forEach(::deleteMesh)
             if (program != 0) GLES30.glDeleteProgram(program)
             if (shadowProgram != 0) GLES30.glDeleteProgram(shadowProgram)
             if (shadowTexture != 0) GLES30.glDeleteTextures(1, intArrayOf(shadowTexture), 0)

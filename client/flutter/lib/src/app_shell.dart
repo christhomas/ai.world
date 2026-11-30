@@ -78,7 +78,7 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
   late final _gamepad = GamepadControls(
     input: _input,
     playing: () => _phase == _Phase.playing,
-    canGoBack: () => _phase == _Phase.playing || _browsing || _joining,
+    canGoBack: () => _phase != _Phase.title || _browsing || _joining,
     onTv: () => setState(() {}),
     interact: () => unawaited(_session?.act('interact')),
     attack: () => unawaited(_session?.act('attack')),
@@ -93,6 +93,8 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
   final _worldKey = GlobalKey(debugLabel: 'world');
   /// The view in `_world` has started its game: one game to a view, however often it makes a renderer.
   bool _started = false;
+  Object? _opening;
+  Future<void>? _closingSession;
   bool _framing = false;
 
   @override
@@ -178,13 +180,22 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
   }
 
   void _open(GameSlot slot) {
+    final opening = Object();
     setState(() {
       _phase = _Phase.opening;
       _trouble = null;
       _browsing = false;
       // one world view for the whole game, kept across every route and theme
       _started = false;
-      _world = NativeWorldView(key: _worldKey, onCreated: (renderer) => _start(slot, renderer));
+      _opening = opening;
+      _world = NativeWorldView(key: _worldKey, onCreated: (renderer) => _start(slot, renderer, opening),
+        onError: (error) {
+          if (identical(_opening, opening)) {
+            _openingFailed(error);
+          } else if (_phase == _Phase.playing) {
+            setState(() => _trouble = 'Display error: $error');
+          }
+        });
     });
     unawaited(_games?.played(slot).catchError((Object _) {}));
   }
@@ -260,15 +271,24 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
     if (mounted) setState(() => _browsing = _browsing && (_games?.games.isNotEmpty ?? false));
   }
 
-  Future<void> _start(GameSlot slot, NativeWorldRenderer renderer) async {
-    if (_started) return;
+  void _openingFailed(Object error) {
+    setState(() {
+      _opening = null;
+      _phase = _Phase.title;
+      _world = null;
+      _trouble = 'Could not open the game: $error';
+    });
+  }
+
+  Future<void> _start(GameSlot slot, NativeWorldRenderer renderer, Object opening) async {
+    if (_started || !identical(_opening, opening)) return;
     _started = true;
     try {
       final size = MediaQuery.sizeOf(context);
       final session = await GameSession.open(slot, root: _root!, viewport: size,
         pipeline: FlutterFramePipeline(renderer), channel: widget.engineChannel, assets: widget.assets,
         describe: widget.describeWorld);
-      if (!mounted) { await session.close(); return; }
+      if (!mounted || !identical(_opening, opening)) { await session.close(); return; }
       session.trouble.addListener(() => setState(() => _trouble = session.trouble.value));
       // a conversation parks the world's controls, as the game does on the page
       session.presentation.addListener(() => _ledger.talking(session.presentation.value['busy'] == 'talking'));
@@ -277,10 +297,10 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
       session.run(this);
       // the volume the player chose last time, which a new game would otherwise not know
       if (_volume case final volume?) unawaited(session.act('volume', args: {'level': volume}));
-      setState(() { _session = session; _phase = _Phase.playing; });
+      setState(() { _opening = null; _session = session; _phase = _Phase.playing; });
       playing.value = session;
     } catch (error) {
-      if (mounted) setState(() { _phase = _Phase.title; _world = null; _trouble = 'Could not open the game: $error'; });
+      if (mounted && identical(_opening, opening)) _openingFailed(error);
     }
   }
 
@@ -291,13 +311,25 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
     // closing begins before the world view goes, so the session knows a frame it is still drawing
     // into that view's renderer was left behind rather than failed (journey_test, 2026-10-17)
     final closing = session?.close();
-    setState(() { _session = null; _phase = _Phase.title; _world = null; _framing = false; });
+    if (closing != null) _closingSession = closing;
+    setState(() { _opening = null; _session = null; _phase = _Phase.title; _world = null; _framing = false; _joining = false; });
     playing.value = null;
     try {
       await closing;
     } catch (error) {
       if (mounted) setState(() => _trouble = 'Your game could not be saved: $error');
+    } finally {
+      if (identical(_closingSession, closing)) _closingSession = null;
     }
+  }
+
+  Future<void> _exitTv() async {
+    try {
+      await _closingSession;
+    } catch (_) {
+      return; // _leave reports the save failure on the title.
+    }
+    if (mounted && _phase == _Phase.title && !_browsing && !_joining) await SystemNavigator.pop();
   }
 
   void _photo() {
@@ -315,15 +347,21 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
     if (ModalRoute.of(context)?.isCurrent == false) {
       unawaited(Navigator.of(context).maybePop());
     } else if (_phase == _Phase.title) {
-      setState(() { _browsing = false; _joining = false; });
+      if (_browsing || _joining) {
+        setState(() { _browsing = false; _joining = false; });
+      } else if (_gamepad.isTv) {
+        unawaited(_exitTv());
+      }
     } else if (_framing) {
       _closePhoto();
     } else if (_input.owner == InputOwner.typing) {
       _ledger.finishTyping();
     } else if (_ledger.route != null) {
       _ledger.back();
-    } else if (_input.acceptsWorld && _phase == _Phase.playing) {
-      _ledger.open('options');
+    } else if (_input.busy == 'talking') {
+      unawaited(_session?.act('dismissDialogue'));
+    } else {
+      unawaited(_leave());
     }
   }
 
@@ -349,7 +387,7 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
 
   @override
   Widget build(BuildContext context) => PopScope(
-    canPop: !_gamepad.isTv || _phase == _Phase.title && !_browsing && !_joining,
+    canPop: !_gamepad.isTv,
     onPopInvokedWithResult: (didPop, _) { if (!didPop) _back(); },
     child: _screen(context),
   );

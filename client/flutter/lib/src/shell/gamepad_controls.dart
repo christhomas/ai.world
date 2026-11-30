@@ -1,6 +1,6 @@
 import 'dart:async';
-import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -55,7 +55,7 @@ class GamepadControls {
     _active = true;
     input.addListener(_inputChanged);
     FocusManager.instance.addEarlyKeyEventHandler(key);
-    if (Platform.isAndroid) {
+    if (defaultTargetPlatform == TargetPlatform.android) {
       channel.setMethodCallHandler(platformEvent);
       unawaited(_detectTv());
     }
@@ -110,9 +110,8 @@ class GamepadControls {
       _hold();
       return KeyEventResult.handled;
     }
-    if (canGoBack() &&
-        (key == LogicalKeyboardKey.gameButtonB ||
-            (isTv && key == LogicalKeyboardKey.escape))) {
+    if ((canGoBack() && key == LogicalKeyboardKey.gameButtonB) ||
+        (isTv && (key == LogicalKeyboardKey.goBack || key == LogicalKeyboardKey.escape))) {
       if (down) back();
       return KeyEventResult.handled;
     }
@@ -181,7 +180,7 @@ class GamepadControls {
     _active = false;
     input.removeListener(_inputChanged);
     FocusManager.instance.removeEarlyKeyEventHandler(key);
-    if (Platform.isAndroid) channel.setMethodCallHandler(null);
+    if (defaultTargetPlatform == TargetPlatform.android) channel.setMethodCallHandler(null);
     reset();
   }
 }
