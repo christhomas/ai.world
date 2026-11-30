@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:ai_world_flutter/ai_world_flutter.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -28,6 +29,33 @@ void main() {
   const channel = MethodChannel('world.ai/state-engine-test');
   final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+  test('a hosted game sends requests over the socket without creating a local engine', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final calls = <Map<String, dynamic>>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      fail('A hosted game called the native engine: ${call.method}');
+    });
+    server.listen((request) async {
+      expect(request.headers.value(HttpHeaders.authorizationHeader), 'Bearer test-token');
+      final socket = await WebSocketTransformer.upgrade(request);
+      socket.listen((text) {
+        final wire = jsonDecode(text as String) as Map<String, dynamic>;
+        calls.add(wire);
+        socket.add(jsonEncode(calls.length == 1 ? {'version': 1, 'sourceSha': 'a' * 40}
+          : {'version': 1, 'session': wire['session'], 'sequence': wire['sequence'],
+            'requestId': wire['id'], 'type': 'result', 'payload': {}}));
+      });
+    });
+    final game = await StateEngine.openGame('game:hosted', {'seed': 3}, channel: channel,
+      remoteUrl: 'ws://${server.address.address}:${server.port}/game', remoteToken: 'test-token');
+    await game.request('start', {'mode': 'local', 'world': 'slot'});
+    await game.request('resync', {'reason': 'scene'});
+    await game.dispose();
+    expect(calls.first, {'session': 'game:hosted', 'options': {'seed': 3}});
+    expect(calls.skip(1).map((wire) => wire['type']), ['start', 'resync']);
+  });
 
   test('an installed game owns a second native engine for its ground and country jobs', () async {
     final opened = <String>[];
