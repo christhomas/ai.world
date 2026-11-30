@@ -20,6 +20,10 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
   static const _video = MethodChannel('world.ai/video');
   WebSocket? _socket;
   bool _ready = false;
+  bool _flowControl = false;
+  int _inputId = 0;
+  final _inputClock = Stopwatch()..start();
+  final _pendingInput = <int, int>{};
   String _status = 'Connecting to AI World…';
   bool _failed = false;
   Offset _drag = Offset.zero;
@@ -40,7 +44,11 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
       look[0] < -.5, look[0] > .5, buttons['guard'], buttons['run']);
     if (motion == _lastMotion && actions.isEmpty) return;
     _lastMotion = motion;
-    socket.add(jsonEncode({'input': input}));
+    if (_flowControl) {
+      if (_pendingInput.length == 32) _pendingInput.remove(_pendingInput.keys.first);
+      _pendingInput[++_inputId] = _inputClock.elapsedMilliseconds;
+    }
+    socket.add(jsonEncode({'input': input, if (_flowControl) 'inputId': _inputId}));
   }
 
   @override
@@ -59,15 +67,24 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
       }
       final socket = await WebSocket.connect(widget.address, headers: {
         'Authorization': 'Bearer ${widget.token}',
-        'X-AI-World-Video-Timestamps': '1',
+        'X-AI-World-Video-Timestamps': '2',
       });
       if (!mounted) { await socket.close(); return; }
       _lastMotion = null;
       _socket = socket;
+      var frames = 0;
       await for (final data in socket) {
         if (!mounted) break;
         if (data is String) {
           final message = jsonDecode(data) as Map;
+          if (message['inputApplied'] case final int id) {
+            final start = _pendingInput.remove(id);
+            if (start != null) {
+              debugPrint('TV_INPUT_ROUND_TRIP ms=${_inputClock.elapsedMilliseconds - start} host_ms=${message['hostMs']}');
+            }
+            continue;
+          }
+          _flowControl = (message['frameWindow'] as int? ?? 0) > 0;
           await _video.invokeMethod<void>('open', {
             'width': message['width'] as int,
             'height': message['height'] as int,
@@ -78,6 +95,7 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
           setState(() => _ready = true);
         } else if (data is List<int>) {
           await _video.invokeMethod<void>('frame', {'bytes': data is Uint8List ? data : Uint8List.fromList(data)});
+          if (_flowControl && ++frames % 2 == 0) socket.add(jsonEncode({'videoAck': frames}));
         }
       }
       if (mounted) throw StateError('The video connection closed');
@@ -87,6 +105,8 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
     } finally {
       await _socket?.close();
       _socket = null;
+      _flowControl = false;
+      _pendingInput.clear();
       await _video.invokeMethod<void>('close');
       if (mounted) setState(() => _ready = false);
     }

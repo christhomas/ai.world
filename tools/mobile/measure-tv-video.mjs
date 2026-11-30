@@ -18,7 +18,7 @@ const png = join(folder, 'decoded.png');
 const stream = createWriteStream(video, { mode: 0o600 });
 const written = once(stream, 'finish');
 const connection = new WebSocket(`ws://127.0.0.1:${port}/video`, {
-  headers: { Authorization: `Bearer ${token}`, 'X-AI-World-Video-Timestamps': '1' },
+  headers: { Authorization: `Bearer ${token}`, 'X-AI-World-Video-Timestamps': '2' },
 });
 const firstFrame = Promise.withResolvers();
 let began;
@@ -27,6 +27,9 @@ let frames = 0;
 let dimensions;
 let previousPts;
 const captureIntervals = [], deliveryIntervals = [];
+const inputRoundTrips = [], hostInputTimes = [];
+const pendingInput = new Map();
+let inputId = 0;
 
 function cadence(intervals) {
   const sorted = intervals.slice().sort((a, b) => a - b);
@@ -36,7 +39,20 @@ function cadence(intervals) {
 
 try {
   connection.on('message', (data, binary) => {
-    if (!binary) { dimensions = JSON.parse(data.toString()); return; }
+    if (!binary) {
+      const message = JSON.parse(data.toString());
+      if (message.inputApplied) {
+        const sentAt = pendingInput.get(message.inputApplied);
+        if (sentAt !== undefined) {
+          pendingInput.delete(message.inputApplied);
+          inputRoundTrips.push(performance.now() - sentAt);
+          hostInputTimes.push(message.hostMs);
+        }
+      } else {
+        dimensions = message;
+      }
+      return;
+    }
     const now = performance.now();
     if (dimensions.timestamps) {
       const pts = Number(data.readBigUInt64BE(0)) / 1000;
@@ -48,13 +64,17 @@ try {
     latest = now;
     frames++;
     stream.write(dimensions.timestamps ? data.subarray(8) : data);
+    if (dimensions.frameWindow && frames % 2 === 0) connection.send(JSON.stringify({ videoAck: frames }));
     firstFrame.resolve();
   });
   const closed = once(connection, 'close');
   await once(connection, 'open');
   const available = await Promise.race([firstFrame.promise.then(() => true), closed.then(() => false)]);
   if (!available) throw new Error('Host closed before sending video');
-  const hold = (move) => connection.send(JSON.stringify({ input: { move, look: [0, 0], held: {}, actions: [] } }));
+  const hold = (move) => {
+    pendingInput.set(++inputId, performance.now());
+    connection.send(JSON.stringify({ input: { move, look: [0, 0], held: {}, actions: [] }, inputId }));
+  };
   let halfway, end;
   try {
     hold([0, 1]);
@@ -76,6 +96,7 @@ try {
   const result = {
     ...dimensions, targetFps: dimensions.fps, frames, seconds: span, fps: (frames - 1) / span,
     captureIntervalMs: cadence(captureIntervals), deliveryIntervalMs: cadence(deliveryIntervals), png,
+    inputRoundTripMs: inputRoundTrips, hostInputMs: hostInputTimes,
   };
   execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-threads', '1', '-i', video,
     '-vf', `select=eq(n\\,${Math.floor(count * .75)})`, '-frames:v', '1', png]);

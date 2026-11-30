@@ -28,6 +28,9 @@ const app = await preview({ ...pageConfig, preview: { host: '127.0.0.1', port: p
 let browser;
 let viewer = null;
 let timed = false;
+let frameWindow = 0;
+let sentFrames = 0;
+let acknowledgedFrames = 0;
 let producer = null;
 let page;
 const held = new Set();
@@ -44,12 +47,13 @@ const listener = new WebSocketServer({ host: '127.0.0.1', port, maxPayload: 2 * 
   },
 });
 
-function setInput(socket, update) {
+function setInput(socket, update, inputId) {
   const { move, look, held: buttons, actions: taps } = update ?? {};
   if (!Array.isArray(move) || !Array.isArray(look) || !Array.isArray(taps) || taps.length > 8) return;
   const [x, z] = move;
   const turn = look[0];
   const next = [z > .26, z < -.26, x < -.26, x > .26, turn < -.5, turn > .5, buttons?.guard === true, buttons?.run === true];
+  const received = performance.now();
   inputQueue = inputQueue.then(async () => {
     if (viewer !== socket || !page) return;
     for (const [i, key] of moves.entries()) {
@@ -59,6 +63,9 @@ function setInput(socket, update) {
     for (const tap of taps) {
       const key = actions.get(tap);
       if (key) await page.keyboard.press(key);
+    }
+    if (frameWindow && Number.isSafeInteger(inputId) && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ inputApplied: inputId, hostMs: Math.round(performance.now() - received) }));
     }
   }).catch(() => socket.close(1011));
 }
@@ -91,7 +98,7 @@ async function startCapture() {
   const endpoint = `ws://127.0.0.1:${port}${producerPath}`;
   const reply = await cdp.send('Runtime.evaluate', {
     awaitPromise: true, userGesture: true, returnByValue: true,
-    expression: `(async ({endpoint, fps, bitrate, level}) => {
+    expression: `(async ({endpoint, fps, bitrate, level, frameWindow}) => {
       const capture = await navigator.mediaDevices.getDisplayMedia({preferCurrentTab:true, audio:false,
         video:{displaySurface:'browser',width:innerWidth,height:innerHeight,frameRate:{ideal:fps,max:fps}}});
       const track = capture.getVideoTracks()[0];
@@ -106,22 +113,29 @@ async function startCapture() {
         avc:{format:'annexb'},latencyMode:'realtime'};
       const hardware = {...config, hardwareAcceleration:'prefer-hardware'};
       const {supported} = await VideoEncoder.isConfigSupported(hardware);
+      let sent = 0, acknowledged = 0;
+      socket.onmessage = ({data}) => { acknowledged = Number(data); };
       const encoder = new VideoEncoder({output(chunk){
         if (socket.readyState !== WebSocket.OPEN) return;
         const bytes = new Uint8Array(8 + chunk.byteLength);
         new DataView(bytes.buffer).setBigUint64(0, BigInt(chunk.timestamp));
         chunk.copyTo(bytes.subarray(8));
         socket.send(bytes);
+        sent++;
       }, error(error){console.error(error.message);socket.close();}});
       encoder.configure(supported ? hardware : config);
-      let sent = 0;
+      let lastKey = -Infinity;
       (async () => {
         try {
           while (socket.readyState === WebSocket.OPEN) {
             const {value,done} = await reader.read();
             if (done) break;
-            if (encoder.encodeQueueSize < 3 && socket.bufferedAmount < 524288) {
-              encoder.encode(value,{keyFrame:sent++%fps===0});
+            const queued = encoder.encodeQueueSize;
+            if (queued < 3 && socket.bufferedAmount < 524288 &&
+                (!frameWindow || sent - acknowledged + queued < frameWindow)) {
+              const keyFrame = value.timestamp - lastKey >= 1_000_000;
+              if (keyFrame) lastKey = value.timestamp;
+              encoder.encode(value,{keyFrame});
             }
             value.close();
           }
@@ -132,7 +146,7 @@ async function startCapture() {
         }
       })().catch(() => socket.close());
       return {hardware: supported, capture: track.getSettings()};
-    })(${JSON.stringify({ endpoint, fps, bitrate, level })})`,
+    })(${JSON.stringify({ endpoint, fps, bitrate, level, frameWindow })})`,
   });
   if (!reply.result.value) throw new Error('Offscreen tab capture did not start');
   const { hardware, capture } = reply.result.value;
@@ -142,19 +156,33 @@ async function startCapture() {
 listener.on('connection', (socket, request) => {
   if (request.url === producerPath) {
     producer = socket;
-    viewer.send(JSON.stringify({ width, height, fps, ...(timed ? { timestamps: true } : {}) }));
+    viewer.send(JSON.stringify({ width, height, fps, timestamps: timed, frameWindow }));
     socket.on('message', (bytes, binary) => {
       if (!binary || viewer?.readyState !== WebSocket.OPEN) return;
       if (viewer.bufferedAmount > 1_048_576) { viewer.close(1011, 'Video fell behind'); return; }
+      sentFrames++;
       viewer.send(timed ? bytes : bytes.subarray(8), { binary: true });
     });
     socket.on('close', () => { producer = null; viewer?.close(1011, 'Video capture stopped'); });
   } else {
     viewer = socket;
-    timed = request.headers['x-ai-world-video-timestamps'] === '1';
+    const protocol = request.headers['x-ai-world-video-timestamps'];
+    timed = protocol === '1' || protocol === '2';
+    // The TCP socket can accept seconds of video while the TV is stalled. Count frames
+    // accepted by its decoder so the producer can skip new captures before encoding them.
+    frameWindow = protocol === '2' ? Math.ceil(fps / 6) : 0;
+    sentFrames = acknowledgedFrames = 0;
     socket.on('message', (bytes, binary) => {
       if (binary || bytes.length > 4096) return;
-      try { setInput(socket, JSON.parse(bytes.toString()).input); } catch { socket.close(1008); }
+      try {
+        const { input, inputId, videoAck } = JSON.parse(bytes.toString());
+        if (input) setInput(socket, input, inputId);
+        if (frameWindow && Number.isSafeInteger(videoAck) && videoAck > acknowledgedFrames && videoAck <= sentFrames &&
+            producer?.readyState === WebSocket.OPEN) {
+          acknowledgedFrames = videoAck;
+          producer.send(String(videoAck));
+        }
+      } catch { socket.close(1008); }
     });
     socket.on('close', () => {
       inputQueue = inputQueue.then(async () => {
