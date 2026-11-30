@@ -20,6 +20,7 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
   static const _video = MethodChannel('world.ai/video');
   WebSocket? _socket;
   bool _ready = false;
+  bool _connecting = false;
   bool _flowControl = false;
   int _inputId = 0;
   final _inputClock = Stopwatch()..start();
@@ -29,8 +30,8 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
   Offset _drag = Offset.zero;
   Object? _lastMotion;
   late final _input = InputOwnerController(_sendInput);
-  late final _gamepad = GamepadControls(input: _input, playing: () => _ready,
-    canGoBack: () => true, onTv: () {}, interact: () => _input.action('interact'),
+  late final _gamepad = GamepadControls(input: _input, playing: () => _ready || _failed,
+    canGoBack: () => true, onTv: () {}, interact: _interact,
     attack: () => _input.action('attack'), openBook: (page) => _input.action(page),
     back: () => unawaited(SystemNavigator.pop()));
 
@@ -60,6 +61,8 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
   }
 
   Future<void> _connect() async {
+    if (_connecting) return;
+    _connecting = true;
     final address = Uri.tryParse(widget.address);
     try {
       if (address == null || (address.scheme != 'wss' && !(address.scheme == 'ws' && address.host == '127.0.0.1'))) {
@@ -101,15 +104,31 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
       if (mounted) throw StateError('The video connection closed');
     } catch (error) {
       debugPrint('TV video stopped: $error');
-      if (mounted) setState(() { _failed = true; _status = 'AI World stream stopped. Press OK to reconnect.'; });
     } finally {
       await _socket?.close();
       _socket = null;
       _flowControl = false;
       _pendingInput.clear();
       await _video.invokeMethod<void>('close');
-      if (mounted) setState(() => _ready = false);
+      _connecting = false;
+      if (mounted) setState(() {
+        _ready = false;
+        _failed = true;
+        _status = 'AI World stream stopped. Press OK to reconnect.';
+      });
     }
+  }
+
+  void _interact() {
+    if (!_failed) {
+      _input.action('interact');
+      return;
+    }
+    setState(() {
+      _failed = false;
+      _status = 'Connecting to AI World…';
+    });
+    unawaited(_connect());
   }
 
   @override
@@ -134,8 +153,6 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
           _input.hold(this, move: [(_drag.dx / 32).clamp(-1.0, 1.0), (-_drag.dy / 32).clamp(-1.0, 1.0)]);
         }, onPanEnd: (_) => _input.release(this), onPanCancel: () => _input.release(this),
         child: const SizedBox.expand())
-    : Center(child: _failed ? TextButton(autofocus: true, onPressed: () {
-        setState(() { _failed = false; _status = 'Connecting to AI World…'; });
-        unawaited(_connect());
-      }, child: Text(_status)) : Text(_status, style: const TextStyle(color: Colors.white))));
+    : Center(child: _failed ? TextButton(autofocus: true, onPressed: _interact,
+        child: Text(_status)) : Text(_status, style: const TextStyle(color: Colors.white))));
 }

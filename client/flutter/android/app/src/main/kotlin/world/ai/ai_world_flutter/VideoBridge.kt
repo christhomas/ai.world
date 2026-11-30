@@ -105,18 +105,7 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         (old.parent as? ViewGroup)?.removeView(old)
     }
 
-    private fun configure(bytes: ByteArray): MediaCodec {
-        val (width, height) = dimensions
-        val codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        decoder = codec
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
-        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1024 * 1024)
-        if (frameRate > 0) {
-            format.setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
-            format.setInteger(MediaFormat.KEY_OPERATING_RATE, frameRate)
-        }
-        format.setInteger("low-latency", 1)
-        format.setInteger("vdec-lowlatency", 1)
+    private fun configure(bytes: ByteArray): MediaCodec? {
         val starts = ArrayList<Pair<Int, Int>>()
         var at = timestampBytes
         while (at + 3 < bytes.size) {
@@ -130,14 +119,31 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
             starts.add(at to prefix)
             at += prefix
         }
+        val parameters = mutableMapOf<Int, ByteBuffer>()
+        var keyFrame = false
         for ((index, start) in starts.withIndex()) {
             if (start.first + start.second >= bytes.size) continue
             val type = bytes[start.first + start.second].toInt() and 31
             if (type == 7 || type == 8) {
                 val end = starts.getOrNull(index + 1)?.first ?: bytes.size
-                format.setByteBuffer("csd-${type - 7}", ByteBuffer.wrap(bytes.copyOfRange(start.first, end)))
+                parameters[type] = ByteBuffer.wrap(bytes.copyOfRange(start.first, end))
             }
+            if (type == 5) keyFrame = true
         }
+        // After recovery, the next IDR with parameter sets can start a fresh decoder.
+        if (!keyFrame || parameters.size != 2) return null
+        val (width, height) = dimensions
+        val codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        decoder = codec
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1024 * 1024)
+        if (frameRate > 0) {
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
+            format.setInteger(MediaFormat.KEY_OPERATING_RATE, frameRate)
+        }
+        format.setInteger("low-latency", 1)
+        format.setInteger("vdec-lowlatency", 1)
+        for ((type, buffer) in parameters) format.setByteBuffer("csd-${type - 7}", buffer)
         codec.configure(format, checkNotNull(surface), null, 0)
         codec.setOnFrameRenderedListener({ _, _, now ->
             if (decoder !== codec) return@setOnFrameRenderedListener
@@ -171,14 +177,18 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         }
         previousArrivalNs = now
         previousPtsUs = ptsUs
-        val codec = decoder ?: configure(bytes)
+        val codec = decoder ?: configure(bytes) ?: return
         val until = System.nanoTime() + 500_000_000L
         var index: Int
         do {
             drain(codec)
             index = codec.dequeueInputBuffer(4_000)
         } while (index < 0 && System.nanoTime() < until)
-        check(index >= 0) { "The decoder fell behind" }
+        if (index < 0) {
+            Log.w("AIWorldVideo", "Decoder stalled, waiting for the next keyframe")
+            resetDecoder()
+            return
+        }
         val input = checkNotNull(codec.getInputBuffer(index))
         input.clear()
         input.put(bytes, timestampBytes, size)
@@ -204,8 +214,14 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
                 // Rebase after a long stall instead of replaying the backlog in a burst.
                 if (clockOffsetNs == 0L || target < now - 80_000_000L || target > now + 90_000_000L) {
                     clockOffsetNs = now + 42_000_000L - ptsNs
-                } else if (target < now) lateFrames++
-                codec.releaseOutputBuffer(output, maxOf(now, ptsNs + clockOffsetNs))
+                }
+                val renderAt = ptsNs + clockOffsetNs
+                if (renderAt < now) lateFrames++
+                if (renderAt < now - 16_000_000L) {
+                    codec.releaseOutputBuffer(output, false)
+                } else {
+                    codec.releaseOutputBuffer(output, maxOf(now, renderAt))
+                }
             }
         }
     }
@@ -221,10 +237,14 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
     }
 
     private fun closeDecoder() {
+        resetDecoder()
+        surface = null
+    }
+
+    private fun resetDecoder() {
         val codec = decoder
         decoder = null
         if (codec != null) runCatching { codec.release() }
-        surface = null
         clockOffsetNs = 0L
         previousPtsUs = -1L
         previousArrivalNs = 0L

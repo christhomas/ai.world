@@ -35,6 +35,7 @@ let producer = null;
 let page;
 const held = new Set();
 let inputQueue = Promise.resolve();
+let pendingMotion;
 const moves = ['w', 's', 'a', 'd', 'q', 'e', 'c', 'Shift'];
 const actions = new Map([['interact', 'Enter'], ['attack', 'x'], ['pack', 'i'], ['map', 'm'], ['options', 'o']]);
 const authorization = Buffer.from(`Bearer ${token}`);
@@ -53,9 +54,18 @@ function setInput(socket, update, inputId) {
   const [x, z] = move;
   const turn = look[0];
   const next = [z > .26, z < -.26, x < -.26, x > .26, turn < -.5, turn > .5, buttons?.guard === true, buttons?.run === true];
-  const received = performance.now();
+  const command = { next, taps, inputId, received: performance.now() };
+  // If Chrome is busy, apply the latest held state once it responds. Button presses stay in order.
+  if (!taps.length && pendingMotion?.socket === socket) {
+    pendingMotion.command = command;
+    return;
+  }
+  const slot = { socket, command };
+  pendingMotion = taps.length ? undefined : slot;
   inputQueue = inputQueue.then(async () => {
+    if (pendingMotion === slot) pendingMotion = undefined;
     if (viewer !== socket || !page) return;
+    const { next, taps, inputId, received } = slot.command;
     for (const [i, key] of moves.entries()) {
       if (next[i] && !held.has(key)) { held.add(key); await page.keyboard.down(key); }
       else if (!next[i] && held.delete(key)) await page.keyboard.up(key);
@@ -185,6 +195,7 @@ listener.on('connection', (socket, request) => {
       } catch { socket.close(1008); }
     });
     socket.on('close', () => {
+      pendingMotion = undefined;
       inputQueue = inputQueue.then(async () => {
         if (page) for (const key of held) await page.keyboard.up(key);
         held.clear();
