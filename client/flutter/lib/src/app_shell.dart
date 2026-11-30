@@ -74,7 +74,8 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
   GameSession? _session;
   String? _trouble;
   late final InputOwnerController _input = InputOwnerController((value) => _session?.hold(value));
-  late final LedgerController _ledger = LedgerController(_input)..addListener(_keepTheme)..addListener(_forgetFocus);
+  late final LedgerController _ledger = LedgerController(_input)
+    ..addListener(_keepTheme)..addListener(_forgetFocus)..addListener(_drawMap);
   late final _gamepad = GamepadControls(
     input: _input,
     playing: () => _phase == _Phase.playing,
@@ -146,6 +147,10 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
   void _showOnMap(Offset place) {
     _mapFocus = place;
     _ledger.open('map');
+  }
+
+  void _drawMap() {
+    if (_gamepad.isTv && _ledger.route == 'map') unawaited(_session?.drawMap());
   }
 
   LedgerTheme? _keptTheme;
@@ -287,7 +292,7 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
       final size = MediaQuery.sizeOf(context);
       final session = await GameSession.open(slot, root: _root!, viewport: size,
         pipeline: FlutterFramePipeline(renderer), channel: widget.engineChannel, assets: widget.assets,
-        describe: widget.describeWorld);
+        describe: widget.describeWorld, deferMapPicture: _gamepad.isTv);
       if (!mounted || !identical(_opening, opening)) { await session.close(); return; }
       session.trouble.addListener(() => setState(() => _trouble = session.trouble.value));
       // a conversation parks the world's controls, as the game does on the page

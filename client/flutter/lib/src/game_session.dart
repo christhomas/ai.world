@@ -102,6 +102,8 @@ class GameSession {
   final SceneGeometryCache _geometry = SceneGeometryCache();
   Future<void> _sceneDrawing = Future<void>.value();
   bool _resyncingScene = false;
+  bool _drawingMap = false;
+  bool _drewScene = false;
   /// What the game last said: the HUD, the conversation, the hero, who owns the input.
   final ValueNotifier<Map<String, dynamic>> presentation = ValueNotifier(const {});
   /// A failure the player should be told about, such as a save that could not be written.
@@ -141,7 +143,8 @@ class GameSession {
   /// Open the slot's game: continue it if it was kept, start it if not.
   static Future<GameSession> open(GameSlot slot, {required Directory root, required Size viewport,
       FlutterFramePipeline? pipeline, MethodChannel? channel, AssetBundle? assets,
-      ParcelSocketFactory sockets = nativeParcelSocket, SoundOutput? sound, DescribeWorld? describe}) async {
+      ParcelSocketFactory sockets = nativeParcelSocket, SoundOutput? sound, DescribeWorld? describe,
+      bool deferMapPicture = false}) async {
     // a named world is asked about every time, as the page asks on every visit: it may have been
     // authored since, and what it was authored with is what the ground is grown from
     Map<String, dynamic>? invite;
@@ -169,8 +172,10 @@ class GameSession {
       'world': records,
       'server': ?slot.server,
       'invite': ?invite,
+      if (deferMapPicture) 'deferMapPicture': true,
     }, channel: channel, assets: assets);
     final session = GameSession._(slot, engine, saves, world, records, pipeline, sockets, sound ?? NativeSound());
+    if (deferMapPicture) session._sinceScene = session.sceneEvery - 1;
     final created = opening.elapsedMilliseconds;
     debugPrint('GAME_OPENING engine=${created}ms');
     try {
@@ -206,6 +211,18 @@ class GameSession {
   Future<void> act(String action, {String? target, Object? args}) async {
     if (_closed) return;
     _take(await engine.request('action', {'action': action, 'target': target, 'args': args}));
+  }
+
+  Future<void> drawMap() async {
+    if (mapPicture != null || _drawingMap || _closing || _closed) return;
+    _drawingMap = true;
+    try {
+      await act('mapPicture');
+    } catch (error) {
+      if (!_closing && !_closed) trouble.value = 'Could not draw the map: $error';
+    } finally {
+      _drawingMap = false;
+    }
   }
 
   /// The app has gone to the background, or come back.
@@ -311,6 +328,10 @@ class GameSession {
     try {
       final frame = SceneFrame.fromJson(packet, geometryCache: _geometry);
       await _pipeline!.draw(frame);
+      if (kDebugMode && !_drewScene) {
+        _drewScene = true;
+        debugPrint('GAME_FIRST_SCENE tick=$_tick');
+      }
       if (frame.full) _resyncingScene = false;
     } catch (error) {
       if (_closing || _closed) return;

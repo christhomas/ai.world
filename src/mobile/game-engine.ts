@@ -42,6 +42,8 @@ export interface EngineOptions {
   invite?: WorldInvite;
   /** Installed apps own a second native context; bare hosts may still run jobs on the step clock. */
   jobs?: 'host';
+  /** The client requests the country picture when its map opens. */
+  deferMapPicture?: boolean;
 }
 
 function optionsFrom(text: string): EngineOptions {
@@ -51,6 +53,7 @@ function optionsFrom(text: string): EngineOptions {
     || typeof value.slot !== 'string' || !value.slot || !value.viewport || !positive(value.viewport.width) || !positive(value.viewport.height)
     || (value.name !== undefined && typeof value.name !== 'string')
     || (value.jobs !== undefined && value.jobs !== 'host')
+    || (value.deferMapPicture !== undefined && typeof value.deferMapPicture !== 'boolean')
     || (value.server !== undefined && (typeof value.server !== 'string' || !/^wss?:\/\/[^\s]+$/.test(value.server)))
     || (value.world !== undefined && (typeof value.world !== 'object' || value.world === null
       || Object.values(value.world).some((text) => typeof text !== 'string')))
@@ -300,14 +303,21 @@ export function create(session: string, optionsText: string): { request(text: st
             wantScene = false;
             const frame = capturing ? host.recording.last : null;
             const shown = presentation(frame ? json(packets.packet(frame)) : null);
-            // the map's picture, once, with the first step: drawn from the terrain, it is the one
-            // model too big to send twice
-            if (!mapDrawn) { mapDrawn = true; shown.models.mapPicture = json(host.mapPicture()); }
+            if (!options.deferMapPicture && !mapDrawn) {
+              shown.models.mapPicture = json(host.mapPicture());
+              mapDrawn = true;
+            }
             return reply({ state: shown });
           }
           case 'action': {
             const { action, target } = request.payload;
-            if (action === 'choose') {
+            if (action === 'mapPicture') {
+              const picture = json(host.mapPicture());
+              mapDrawn = true;
+              const shown = presentation(null);
+              shown.models.mapPicture = picture;
+              return reply({ state: shown });
+            } else if (action === 'choose') {
               const row = Number(target);
               if (!Number.isSafeInteger(row) || !host.conversation.isOpen) throw new Error('Nothing to choose from');
               host.conversation.choose(row);
