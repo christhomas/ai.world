@@ -33,8 +33,8 @@ internal class VideoBridge(messenger: BinaryMessenger, private val textures: Tex
                 try {
                     val response = when (call.method) {
                         "open" -> open(requireNotNull(entry), requireNotNull(width), requireNotNull(height))
-                        "frame" -> enqueue(requireNotNull(bytes))
-                        "close" -> closeDecoder()
+                        "frame" -> { enqueue(requireNotNull(bytes)); null }
+                        "close" -> { closeDecoder(); null }
                         else -> throw IllegalArgumentException("Unknown video operation")
                     }
                     main.post { result.success(response) }
