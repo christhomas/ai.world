@@ -123,7 +123,7 @@ final class FlutterFramePipeline {
 
   final NativeWorldRenderer renderer;
   final Set<String> _mounted = <String>{};
-  final Map<String, String> _fingerprints = <String, String>{};
+  final Map<String, Object> _fingerprints = <String, Object>{};
 
   Future<void> _drawing = Future<void>.value();
   bool _needsFull = true;
@@ -157,7 +157,7 @@ final class FlutterFramePipeline {
       cutaway = CutawayState(enabled: state['enabled'] == true, heroX: hero[0], heroY: hero[1], heroZ: hero[2]);
     }
     final uploads = <RenderMesh>[];
-    final fingerprints = <String, String>{};
+    final fingerprints = <String, Object>{};
     final next = <String>{};
     for (final node in frame.nodes) {
       if (node['visible'] == false) continue;
@@ -179,7 +179,7 @@ final class FlutterFramePipeline {
       }
       final id = _meshId(node);
       final season = _seasoned(node) ? frame.season : null;
-      final fingerprint = jsonEncode(<String, Object?>{
+      final meshState = <String, Object?>{
         'geometryId': node['geometryId'],
         // Older/local test fixtures can still supply raw geometry directly.
         if (node['geometryId'] == null) ...{
@@ -197,12 +197,15 @@ final class FlutterFramePipeline {
         'renderOrder': node['renderOrder'],
         // baked into the vertices, so a new season is a new upload of what it colours
         'season': season?.toJson(),
-      });
+      };
+      // Packet records keep their unchanged arrays across deltas. Compare those by identity
+      // before looking at their contents. Unversioned callers may edit their own arrays in place.
+      final fingerprint = frame.generation == null ? jsonEncode(meshState) : meshState;
       if (!next.add(id)) {
         throw FormatException('Two scene nodes are both named $id');
       }
       fingerprints[id] = fingerprint;
-      if (!frame.full && _fingerprints[id] == fingerprint) continue;
+      if (!frame.full && _sameMeshValue(_fingerprints[id], fingerprint)) continue;
       final mesh = _mesh(
         kind == 'points' ? _expandPoints(node) : node,
         id,
@@ -476,6 +479,25 @@ final class FlutterFramePipeline {
       'indices': indices,
     };
   }
+}
+
+bool _sameMeshValue(Object? before, Object? after) {
+  if (identical(before, after)) return true;
+  if (before is List && after is List) {
+    if (before.length != after.length) return false;
+    for (var i = 0; i < before.length; i++) {
+      if (!_sameMeshValue(before[i], after[i])) return false;
+    }
+    return true;
+  }
+  if (before is Map && after is Map) {
+    if (before.length != after.length) return false;
+    for (final key in before.keys) {
+      if (!after.containsKey(key) || !_sameMeshValue(before[key], after[key])) return false;
+    }
+    return true;
+  }
+  return before == after;
 }
 
 List<double> _numbers(Object? values) =>
