@@ -23,15 +23,24 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
   String _status = 'Connecting to AI World…';
   bool _failed = false;
   Offset _drag = Offset.zero;
-  late final _input = InputOwnerController((input) => _send({'input': input}));
+  Object? _lastMotion;
+  late final _input = InputOwnerController(_sendInput);
   late final _gamepad = GamepadControls(input: _input, playing: () => _texture != null,
     canGoBack: () => true, onTv: () {}, interact: () => _input.action('interact'),
     attack: () => _input.action('attack'), openBook: (page) => _input.action(page),
     back: () => unawaited(SystemNavigator.pop()));
 
-  void _send(Map<String, Object?> input) {
+  void _sendInput(Map<String, Object?> input) {
     final socket = _socket;
-    if (socket?.readyState == WebSocket.open) socket!.add(jsonEncode(input));
+    if (socket == null || socket.readyState != WebSocket.open) return;
+    final move = input['move'] as List<double>, look = input['look'] as List<double>;
+    final buttons = input['held'] as Map, actions = input['actions'] as List;
+    // The host drives keyboard bindings. Analog jitter inside one direction changes nothing.
+    final motion = (move[0] < -.26, move[0] > .26, move[1] < -.26, move[1] > .26,
+      look[0] < -.5, look[0] > .5, buttons['guard'], buttons['run']);
+    if (motion == _lastMotion && actions.isEmpty) return;
+    _lastMotion = motion;
+    socket.add(jsonEncode({'input': input}));
   }
 
   @override
@@ -50,6 +59,7 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
       }
       final socket = await WebSocket.connect(widget.address, headers: {'Authorization': 'Bearer ${widget.token}'});
       if (!mounted) { await socket.close(); return; }
+      _lastMotion = null;
       _socket = socket;
       await for (final data in socket) {
         if (!mounted) break;
@@ -96,7 +106,7 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
           _drag += event.delta;
           _input.hold(this, move: [(_drag.dx / 32).clamp(-1.0, 1.0), (-_drag.dy / 32).clamp(-1.0, 1.0)]);
         }, onPanEnd: (_) => _input.release(this), onPanCancel: () => _input.release(this),
-        child: SizedBox.expand(child: Texture(textureId: _texture!)))
+        child: SizedBox.expand(child: Texture(textureId: _texture!, filterQuality: FilterQuality.none)))
     : Center(child: _failed ? TextButton(autofocus: true, onPressed: () {
         setState(() { _failed = false; _status = 'Connecting to AI World…'; });
         unawaited(_connect());
