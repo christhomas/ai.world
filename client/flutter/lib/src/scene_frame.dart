@@ -120,11 +120,14 @@ final class SeasonTint {
 
 /// Maps the same neutral frame submitted to WebGL and recording onto native buffers.
 final class FlutterFramePipeline {
-  FlutterFramePipeline(this.renderer);
+  FlutterFramePipeline(this.renderer, {this.retainTransforms = false});
 
   final NativeWorldRenderer renderer;
+  final bool retainTransforms;
   final Set<String> _mounted = <String>{};
   final Map<String, Object> _fingerprints = <String, Object>{};
+  Map<String, Object?> _worldMatrices = {};
+  static const _identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
   final _timing = tvPlaytestTiming ? TvPlaytestTiming('submit') : null;
 
   Future<void> _drawing = Future<void>.value();
@@ -161,6 +164,8 @@ final class FlutterFramePipeline {
       cutaway = CutawayState(enabled: state['enabled'] == true, heroX: hero[0], heroY: hero[1], heroZ: hero[2]);
     }
     final uploads = <RenderMesh>[];
+    final transforms = <String, Map<String, Object>>{};
+    final worldMatrices = <String, Object?>{};
     final fingerprints = <String, Object>{};
     final next = <String>{};
     for (final node in frame.nodes) {
@@ -183,6 +188,8 @@ final class FlutterFramePipeline {
       }
       final id = _meshId(node);
       final season = _seasoned(node) ? frame.season : null;
+      final retained = retainTransforms && frame.generation != null && kind == 'mesh' &&
+          node['geometryId'] != null && (node['material'] as Map)['intent'] != 'water';
       final meshState = <String, Object?>{
         'geometryId': node['geometryId'],
         // Older/local test fixtures can still supply raw geometry directly.
@@ -190,7 +197,7 @@ final class FlutterFramePipeline {
           'attributes': node['attributes'],
           'indices': node['indices'],
         },
-        'world': node['world'],
+        if (!retained) 'world': node['world'],
         'instanceMatrices': node['instanceMatrices'],
         'instanceColours': node['instanceColours'],
         'material': node['material'],
@@ -209,15 +216,30 @@ final class FlutterFramePipeline {
         throw FormatException('Two scene nodes are both named $id');
       }
       fingerprints[id] = fingerprint;
-      if (!frame.full && _sameMeshValue(_fingerprints[id], fingerprint)) continue;
+      final upload = frame.full || !_sameMeshValue(_fingerprints[id], fingerprint);
+      if (retained) {
+        final matrix = node['world'];
+        worldMatrices[id] = matrix;
+        if (upload || !_sameMeshValue(_worldMatrices[id], matrix)) {
+          final model = _numbers(matrix);
+          transforms[id] = {
+            'world': Float32List.fromList(model),
+            'normal': Float32List.fromList(_normalMatrix(model)),
+            'mirrored': _linearDeterminant(model) < 0,
+          };
+        }
+      }
+      if (!upload) continue;
       final mesh = _mesh(
-        kind == 'points' ? _expandPoints(node) : node,
+        kind == 'points' ? _expandPoints(node) : retained ? {...node, 'world': _identity} : node,
         id,
         season,
       );
       if (mesh == null) {
         next.remove(id);
         fingerprints.remove(id);
+        transforms.remove(id);
+        worldMatrices.remove(id);
         continue;
       }
       uploads.add(mesh);
@@ -229,7 +251,7 @@ final class FlutterFramePipeline {
         projection: Float32List.fromList(projection), world: Float32List.fromList(world),
         background: frame.background ?? 0x080b18, renderTimeMs: frame.renderTimeMs,
         fog: frame.fog, coast: frame.coast, nodes: lights, cutaway: cutaway,
-        meshes: uploads, removed: frame.full ? [] : removed, meshIds: next.toList());
+        meshes: uploads, removed: frame.full ? [] : removed, meshIds: next.toList(), transforms: transforms);
       if (timing != null) {
         final ready = timing.now;
         timing.record('bake', prepared! - began!);
@@ -244,6 +266,7 @@ final class FlutterFramePipeline {
       for (final old in removed) { await renderer.removeMesh(old); }
     }
     _needsFull = false;
+    _worldMatrices = worldMatrices;
     _fingerprints
       ..clear()
       ..addAll(fingerprints);

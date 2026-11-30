@@ -91,6 +91,9 @@ final class NativeWorldRenderer {
 
   Future<bool> supportsCoast() async => await _channel.invokeMethod<bool>('supportsCoast') ?? true;
 
+  Future<bool> supportsMeshTransforms() async =>
+      await _channel.invokeMethod<bool>('supportsMeshTransforms') ?? false;
+
   Future<void> putMesh(RenderMesh mesh) => _invoke('putMesh', _meshMessage(mesh));
 
   static Map<String, Object> _meshMessage(RenderMesh mesh) => <String, Object>{
@@ -135,12 +138,14 @@ final class NativeWorldRenderer {
       required Float32List projection, required Float32List world, required int background,
       double? renderTimeMs, Map<String, dynamic>? fog, Map<String, dynamic>? coast,
       required List<Map<String, dynamic>> nodes, required CutawayState cutaway,
-      required List<RenderMesh> meshes, required List<String> removed, required List<String> meshIds}) =>
+      required List<RenderMesh> meshes, required List<String> removed, required List<String> meshIds,
+      Map<String, Map<String, Object>> transforms = const {}}) =>
     _invoke('applyScene', {
       'generation': generation, 'full': full, 'meshIds': meshIds,
       'frame': _sceneMessage(projection: projection, world: world, background: background,
         renderTimeMs: renderTimeMs, fog: fog, coast: coast, nodes: nodes),
       'cutaway': cutaway.toMessage(), 'meshes': meshes.map(_meshMessage).toList(), 'removed': removed,
+      if (transforms.isNotEmpty) 'transforms': transforms,
     });
 
   static Map<String, Object> _sceneMessage({

@@ -40,6 +40,7 @@ class WorldRendererBridge(
         try {
             when (call.method) {
                 "supportsCoast" -> result.success(gles3)
+                "supportsMeshTransforms" -> result.success(!gles3)
                 "create" -> {
                     val width = call.argument<Int>("width") ?: 1
                     val height = call.argument<Int>("height") ?: 1
@@ -72,9 +73,17 @@ class WorldRendererBridge(
                         (mesh.argument<String>("meshId") ?: error("mesh id missing")) to mesh.mesh()
                     }
                     check(meshes.size == rawMeshes.size) { "duplicate scene mesh" }
+                    val transforms = call.argument<Map<String, Map<String, Any>>>("transforms").orEmpty().mapValues { (_, raw) ->
+                        val transform = MethodCall("meshTransform", raw)
+                        val model = transform.argument<FloatArray>("world") ?: error("mesh transform missing")
+                        val normal = transform.argument<FloatArray>("normal") ?: error("mesh normals missing")
+                        check(!gles3 && model.size == 16 && normal.size == 9 &&
+                            model.all { it.isFinite() } && normal.all { it.isFinite() }) { "invalid mesh transform" }
+                        MeshTransform(model, normal, transform.argument<Boolean>("mirrored") == true)
+                    }
                     renderer.applyScene(call.argument<Number>("generation")?.toLong() ?: error("generation missing"),
                         call.argument<Boolean>("full") ?: error("full missing"),
-                        call.argument<List<String>>("meshIds") ?: error("meshIds missing"), meshes,
+                        call.argument<List<String>>("meshIds") ?: error("meshIds missing"), meshes, transforms,
                         call.argument<List<String>>("removed") ?: error("removed missing"), {
                             renderer.sceneFrame(projection, world, frame.argument<Int>("background") ?: 0x080b18,
                                 frame.argument<List<Map<String, Any>>>("lights") ?: emptyList(),
@@ -165,10 +174,27 @@ private data class Mesh(val vertices: FloatArray, val indices: IntArray,
     val blend: String, val depthWrite: Boolean, val depthTest: Boolean, val doubleSided: Boolean, val backSide: Boolean,
     val renderOrder: Int, val transparent: Boolean)
 private data class GpuPart(val vertex: Int, val index: Int, val count: Int)
+private data class MeshTransform(val world: FloatArray, val normal: FloatArray, val mirrored: Boolean)
+private val IDENTITY_MODEL = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
+private val IDENTITY_NORMAL = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
 private data class GpuMesh(val parts: List<GpuPart>,
     val castShadow: Boolean, val receiveShadow: Boolean, val opacity: Float, val emissive: FloatArray,
     val blend: String, val depthWrite: Boolean, val depthTest: Boolean, val doubleSided: Boolean, val backSide: Boolean,
-    val renderOrder: Int, val transparent: Boolean, val center: FloatArray)
+    val renderOrder: Int, val transparent: Boolean, val localCenter: FloatArray) {
+    var center = localCenter
+        private set
+    var transform: MeshTransform? = null
+        private set
+
+    fun place(transform: MeshTransform?) {
+        this.transform = transform
+        val model = transform?.world
+        val (x, y, z) = localCenter
+        center = if (model == null) localCenter else FloatArray(3) { axis ->
+            model[axis] * x + model[4 + axis] * y + model[8 + axis] * z + model[12 + axis]
+        }
+    }
+}
 
 /**
  * The camera the web's sun casts its shadow map through (#512). three.js stands it at the light and
@@ -207,6 +233,7 @@ private class GLWorldRenderer(
     private val surface = Surface(entry.surfaceTexture())
     private val pending = linkedMapOf<String, Mesh>()
     private val gpu = linkedMapOf<String, GpuMesh>()
+    private val meshTransforms = mutableMapOf<String, MeshTransform>()
     private var viewportWidth = width
     private var viewportHeight = height
     private var reportAt = 0L
@@ -299,22 +326,33 @@ private class GLWorldRenderer(
     fun resize(width: Int, height: Int) = post {
         sizeSurface(width, height)
     }
-    fun putMesh(id: String, mesh: Mesh) = post { pending[id] = mesh }
+    fun putMesh(id: String, mesh: Mesh) = post {
+        pending[id] = mesh
+        meshTransforms.remove(id)
+    }
 
     /** One turn on the GL thread: no draw can observe a partially applied generation. */
     fun applyScene(generation: Long, full: Boolean, meshIds: List<String>, updates: Map<String, Mesh>,
+        transforms: Map<String, MeshTransform>,
         removed: List<String>, globals: () -> Unit, reply: (Result<Unit>) -> Unit) {
         if (!running || !handler.post {
             val outcome = runCatching {
                 sceneGeneration.validate(generation, full, pending.keys + gpu.keys, updates.keys, removed, meshIds)
+                check(transforms.isEmpty() || meshIds.toHashSet().containsAll(transforms.keys)) {
+                    "scene transform names an unknown mesh"
+                }
                 sceneValid = false
                 if (full) {
                     pending.clear()
                     gpu.values.forEach(::deleteMesh)
                     gpu.clear()
+                    meshTransforms.clear()
                 }
                 removed.forEach(::removeMesh)
                 pending.putAll(updates)
+                updates.keys.forEach { meshTransforms.remove(it) }
+                meshTransforms.putAll(transforms)
+                transforms.forEach { (id, transform) -> if (id !in pending) gpu[id]?.place(transform) }
                 globals()
                 sceneGeneration.commit(generation)
                 sceneMeshOrder = meshIds.toList()
@@ -327,6 +365,7 @@ private class GLWorldRenderer(
     }
     fun removeMesh(id: String) = post {
         pending.remove(id)
+        meshTransforms.remove(id)
         gpu.remove(id)?.let(::deleteMesh)
     }
     fun camera(x: Float, y: Float, z: Float, yaw: Float, pitch: Float, zoom: Float) = post {
@@ -528,6 +567,7 @@ private class GLWorldRenderer(
             if (count > 0) for (axis in 0..2) center[axis] /= count
             gpu[id] = GpuMesh(parts, mesh.castShadow, mesh.receiveShadow, mesh.opacity, mesh.emissive, mesh.blend,
                 mesh.depthWrite, mesh.depthTest, mesh.doubleSided, mesh.backSide, mesh.renderOrder, mesh.transparent, center)
+                .apply { place(meshTransforms[id]) }
         }
         pending.clear()
     }
@@ -661,6 +701,10 @@ private class GLWorldRenderer(
                 val distance = dx * dx + dy * dy + dz * dz
                 if (mesh.transparent) -distance else distance
             })
+        val modelLocation = if (gles3) -1 else GLES30.glGetUniformLocation(activeProgram, "uModel")
+        val normalLocation = if (gles3) -1 else GLES30.glGetUniformLocation(activeProgram, "uModelNormal")
+        var previousTransform: MeshTransform? = null
+        var firstModel = true
         ordered.forEach { mesh ->
             if (shadow && !mesh.castShadow) return@forEach
             if (shadow) {
@@ -670,6 +714,16 @@ private class GLWorldRenderer(
                 }
             }
             if (!shadow) {
+                if (!gles3) {
+                    val transform = mesh.transform
+                    if (firstModel || transform !== previousTransform) {
+                        GLES30.glUniformMatrix4fv(modelLocation, 1, false, transform?.world ?: IDENTITY_MODEL, 0)
+                        GLES30.glUniformMatrix3fv(normalLocation, 1, false, transform?.normal ?: IDENTITY_NORMAL, 0)
+                        GLES30.glFrontFace(if (transform?.mirrored == true) GLES30.GL_CW else GLES30.GL_CCW)
+                        previousTransform = transform
+                        firstModel = false
+                    }
+                }
                 GLES30.glDepthMask(mesh.depthWrite)
                 if (mesh.depthTest) GLES30.glEnable(GLES30.GL_DEPTH_TEST) else GLES30.glDisable(GLES30.GL_DEPTH_TEST)
                 if (mesh.doubleSided) GLES30.glDisable(GLES30.GL_CULL_FACE) else {
@@ -707,6 +761,7 @@ private class GLWorldRenderer(
         }
         if (!shadow) { GLES30.glDepthMask(true); GLES30.glDisable(GLES30.GL_BLEND); GLES30.glEnable(GLES30.GL_DEPTH_TEST) }
         GLES30.glEnable(GLES30.GL_CULL_FACE)
+        if (!gles3) GLES30.glFrontFace(GLES30.GL_CCW)
         GLES30.glCullFace(GLES30.GL_BACK)
     }
 

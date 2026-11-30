@@ -293,10 +293,14 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
     _started = true;
     try {
       final size = MediaQuery.sizeOf(context);
+      final remoteUrl = _gamepad.isTv ? widget.tvGameHost : null;
+      final retainTransforms = remoteUrl != null && remoteUrl.isNotEmpty && await renderer.supportsMeshTransforms();
+      if (!mounted || !identical(_opening, opening)) return;
       final session = await GameSession.open(slot, root: _root!, viewport: size,
-        pipeline: FlutterFramePipeline(renderer), channel: widget.engineChannel, assets: widget.assets,
+        pipeline: FlutterFramePipeline(renderer, retainTransforms: retainTransforms),
+        channel: widget.engineChannel, assets: widget.assets,
         describe: widget.describeWorld, deferMapPicture: _gamepad.isTv,
-        remoteUrl: _gamepad.isTv ? widget.tvGameHost : null, remoteToken: widget.tvGameToken);
+        remoteUrl: remoteUrl, remoteToken: widget.tvGameToken);
       if (!mounted || !identical(_opening, opening)) { await session.close(); return; }
       session.trouble.addListener(() => setState(() => _trouble = session.trouble.value));
       // a conversation parks the world's controls, as the game does on the page

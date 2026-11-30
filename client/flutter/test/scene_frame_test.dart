@@ -114,6 +114,56 @@ void main() {
     expect(cache.needsResync, isTrue);
   });
 
+  test('hosted GLES2 sends a moving mesh transform without rebuilding its buffers', () async {
+    const channel = MethodChannel('world.ai/retained-transforms');
+    final calls = <Map>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'create') return 71;
+      if (call.method == 'applyScene') calls.add(call.arguments as Map);
+      return null;
+    });
+    final renderer = await NativeWorldRenderer.create(width: 1280, height: 720, channel: channel);
+    final pipeline = FlutterFramePipeline(renderer, retainTransforms: true);
+    final cache = SceneGeometryCache();
+    const identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    final translated = [...identity]..[12] = 5;
+    final frame = {
+      'camera': {'orthographic': true, 'projection': identity, 'world': identity},
+      'nodes': <Object>[],
+    };
+    final fields = {'version': 1, 'removed': <String>[], 'released': <String>[]};
+    await pipeline.draw(SceneFrame.fromJson({
+      ...fields, 'full': true, 'generation': 1, 'order': ['1'], 'changes': <Object>[],
+      'frame': {...frame, 'nodes': [{
+        'id': 1, 'parent': null, 'kind': 'mesh', 'visible': true, 'world': translated, 'geometryId': 'g1',
+        'material': {'intent': 'lit'},
+      }]},
+      'geometries': {'g1': {'attributes': {
+        'position': {'size': 3, 'values': <double>[0, 0, 0, 1, 0, 0, 0, 1, 0]},
+      }, 'indices': [0, 1, 2]}},
+    }, geometryCache: cache));
+    final first = calls.single;
+    expect((((first['meshes'] as List).single as Map)['vertices'] as Float32List).first, 0);
+    expect((first['transforms'] as Map)['scene:1']['world'], translated);
+
+    final reflected = [...translated]..[0] = -2..[12] = 6;
+    Map<String, dynamic> delta(int generation, List<double> matrix) => {
+      ...fields, 'full': false, 'generation': generation, 'frame': frame, 'geometries': <String, Object>{},
+      'changes': [{'id': 1, 'world': matrix}],
+    };
+    await pipeline.draw(SceneFrame.fromJson(delta(2, reflected), geometryCache: cache));
+    expect(calls.last['meshes'], isEmpty);
+    final transform = (calls.last['transforms'] as Map)['scene:1'] as Map;
+    expect(transform['world'], reflected);
+    expect((transform['normal'] as Float32List).first, -0.5);
+    expect(transform['mirrored'], true);
+    await pipeline.draw(SceneFrame.fromJson(delta(3, reflected), geometryCache: cache));
+    expect(calls.last['meshes'], isEmpty);
+    expect(calls.last['transforms'], isNull);
+    await renderer.dispose();
+  });
+
   test('a neutral game frame drives native camera, lights, coast, cutaway and geometry', () async {
     const channel = MethodChannel('world.ai/scene-test');
     final calls = <MethodCall>[];
