@@ -51,9 +51,11 @@ class Tv:
         self.require_focus()
         png = self.run('exec-out', 'screencap', '-p', timeout=15)
         self.require_focus()
-        if not png.startswith(b'\x89PNG\r\n\x1a\n'):
+        # Some TV firmware prints a diagnostic before the PNG even on exec-out.
+        start = png.find(b'\x89PNG\r\n\x1a\n')
+        if start < 0:
             raise RuntimeError('Android did not return a PNG screenshot.')
-        return png
+        return png[start:]
 
     def labels(self):
         self.require_focus()
