@@ -235,6 +235,8 @@ export interface Seat {
   sampler: TerrainSampler;
   sample: TileSample;
   all: Structure[];
+  /** Buildings or paths that may meet the proposed plot, when the caller indexes them. */
+  nearby?: (x: number, z: number, reach: number) => readonly Structure[];
   villages: readonly Village[];
   /** The crossroads: what the castle is found from, stands off, and looks at. */
   x: number;
@@ -266,7 +268,8 @@ export function seatACastle(o: Seat, side: number, id: string, name: string): Ca
   for (const hand of [side, -side]) {
     for (let lat = probe.roadWidth + CASTLE.OFF_THE_ROAD; lat < CASTLE.LOOK_OUT_TO; lat += CASTLE.STRIDE) {
       const tx = Math.round(o.x - probe.uz * lat * hand), tz = Math.round(o.z + probe.ux * lat * hand);
-      if (!plotIsClear(o.all, o.villages, tx, tz)) continue;
+      const nearby = o.nearby?.(tx, tz, CASTLE.HALF + CASTLE.APRON) ?? o.all;
+      if (!plotIsClear(nearby, o.villages, tx, tz)) continue;
       const level = castlePlot(o.sampler, o.sample, tx, tz);
       if (level === null) continue;
       return layCastle(o.all, o.sampler, tx, tz, level, o.x, o.z, id, name);

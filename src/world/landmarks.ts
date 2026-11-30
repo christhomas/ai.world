@@ -7,8 +7,9 @@ import { pairJetties } from './piers';
 import { rand2 } from '../core/rng';
 import { derive } from '../core/salts';
 import { PREFIX } from './names';
-import { StructureKind, type Pier, type Poi, type Settling, type Signpost, type Site, type Structure, type Village } from './structures';
+import { structureBounds, StructureKind, type Pier, type Poi, type Settling, type Signpost, type Site, type Structure, type Village } from './structures';
 import { TileType, type TerrainSampler, type TileSample } from './terrain';
+import { CellIndex } from './spatial';
 
 /**
  * What stands between the villages: jetties, signposts, caves, wrecks and castles.
@@ -135,8 +136,13 @@ export function markTheWay(o: Between): Marked {
   }
 
   // --- signposts: at junction nodes between settlements, naming the way ---
+  const degrees = new Uint32Array(graph.nodes.length);
+  for (const { a, b } of graph.edges) {
+    degrees[a]++;
+    if (a !== b) degrees[b]++;
+  }
   const junctions = graph.nodes
-    .map((n, i) => ({ n, i, degree: graph.edges.filter((e) => e.a === i || e.b === i).length }))
+    .map((n, i) => ({ n, degree: degrees[i] }))
     .filter(({ n, degree }) => degree >= 3 && villages.every((v) => Math.hypot(v.x - n.x, v.z - n.z) > v.radius));
   shuffle(rng, junctions);
   for (const { n } of junctions) {
@@ -159,6 +165,20 @@ export function markTheWay(o: Between): Marked {
     signposts.push({ x: tx + 0.5, z: tz + 0.5, directions: near });
   }
 
+  // Landmarks only add to the structure list. Index those additions before the next overlap test.
+  const built = new CellIndex(16, all.length);
+  let indexed = 0;
+  const nearby = (x: number, z: number, reach: number): Structure[] => {
+    for (; indexed < all.length; indexed++) {
+      const s = all[indexed];
+      const b = structureBounds(s);
+      built.insert(indexed,
+        Math.min(b.minX, s.tx - s.hw - 1), Math.min(b.minZ, s.tz - s.hd - 1),
+        Math.max(b.maxX, s.tx + s.hw + 1), Math.max(b.maxZ, s.tz + s.hd + 1));
+    }
+    return built.query(x - reach, z - reach, x + reach, z + reach).map((i) => all[i]);
+  };
+
   // --- caves in the high ground, wrecks on the beaches ---
   const siteNodes = graph.nodes.map((n, i) => ({ n, i })).filter(({ n }) => n.depth >= 2);
   shuffle(rng, siteNodes);
@@ -170,7 +190,7 @@ export function markTheWay(o: Between): Marked {
     // walk outward from the road looking for a cliff face (cave) or a beach (wreck)
     for (let lat = probe.roadWidth + 3; lat < probe.landWidth + 8; lat += 1.5) {
       const x = Math.floor(n.x - probe.uz * lat * side), z = Math.floor(n.z + probe.ux * lat * side);
-      if (all.some((s) => Math.abs(s.tx - x) <= s.hw + 3 && Math.abs(s.tz - z) <= s.hd + 3)) continue;
+      if (nearby(x, z, 3).some((s) => Math.abs(s.tx - x) <= s.hw + 3 && Math.abs(s.tz - z) <= s.hd + 3)) continue;
       if (villages.some((v) => Math.hypot(v.x - x, v.z - z) < v.radius)) break;
       sampler.sampleTile(x, z, sample);
       const level = sample.level;
@@ -250,7 +270,7 @@ export function markTheWay(o: Between): Marked {
     let pick = nameKey(`castle:${n.x},${n.z}`) % CASTLE_NAMES.length;
     while (castles.some((c) => c.name === CASTLE_NAMES[pick])) pick = (pick + 1) % CASTLE_NAMES.length;
     const name = CASTLE_NAMES[pick];
-    const raised = seatACastle({ sampler, sample, all, villages, x: n.x, z: n.z }, side, `castle:${name}`, name);
+    const raised = seatACastle({ sampler, sample, all, villages, nearby, x: n.x, z: n.z }, side, `castle:${name}`, name);
     if (raised) castles.push(raised);
   }
 
