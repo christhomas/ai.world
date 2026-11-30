@@ -197,6 +197,7 @@ class _AppShellState extends State<AppShell> with TickerProviderStateMixin, Widg
       _started = false;
       _opening = opening;
       _world = NativeWorldView(key: _worldKey, onCreated: (renderer) => _start(slot, renderer, opening),
+        drawOnDemand: _gamepad.isTv && (widget.tvGameHost?.isNotEmpty ?? false),
         onError: (error) {
           if (identical(_opening, opening)) {
             _openingFailed(error);

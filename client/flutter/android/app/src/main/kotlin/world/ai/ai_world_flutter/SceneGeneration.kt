@@ -2,7 +2,8 @@ package world.ai.ai_world_flutter
 
 /** Guard a complete scene transaction before any camera, mesh or GPU state changes. */
 internal class SceneGeneration {
-    private var last = 0L
+    var last = 0L
+        private set
     private var needsFull = true
 
     fun validate(generation: Long, full: Boolean, current: Set<String>, updates: Set<String>,

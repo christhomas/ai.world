@@ -48,7 +48,8 @@ class WorldRendererBridge(
                     try {
                         entry.surfaceTexture().setDefaultBufferSize(width, height)
                         val timing = call.argument<Int>("playtestTiming") == 1
-                        renderers[entry.id()] = GLWorldRenderer(entry, width, height, gles3, timing)
+                        val drawOnDemand = call.argument<Int>("drawOnDemand") == 1
+                        renderers[entry.id()] = GLWorldRenderer(entry, width, height, gles3, timing, drawOnDemand)
                         result.success(entry.id())
                     } catch (failure: Throwable) {
                         entry.release()
@@ -225,6 +226,7 @@ private class GLWorldRenderer(
     height: Int,
     private val gles3: Boolean,
     private val timing: Boolean,
+    private val drawOnDemand: Boolean,
 ) {
     private val thread = HandlerThread("ai-world-gles-${entry.id()}").apply { start() }
     private val handler = Handler(thread.looper)
@@ -235,6 +237,8 @@ private class GLWorldRenderer(
     private var viewportWidth = width
     private var viewportHeight = height
     private var reportAt = 0L
+    private var lastSwappedGeneration = 0L
+    private var lastSceneSwapAt = 0L
     private val uploadTimes = mutableListOf<Long>()
     private val drawTimes = mutableListOf<Long>()
     private var program = 0
@@ -468,7 +472,7 @@ private class GLWorldRenderer(
         }
     }
 
-    /** Whether anything has been sent since the last frame: a scene, a mesh, a camera, a size, a picture asked for. */
+    /** Whether the scene, meshes, camera or size changed since the last frame. */
     private var changed = true
     private fun post(block: () -> Unit) {
         if (!running) return
@@ -573,21 +577,19 @@ private class GLWorldRenderer(
     private fun drawLoop() {
         if (!running) return
         if (!sceneValid) { handler.postDelayed(::drawLoop, 16); return }
+        // A hosted frame supplies its own shader clock. The previous texture is still current
+        // until another scene arrives, unless a resize, camera change or read-back needs a draw.
+        if (!changed && armed.isEmpty()) {
+            if (gpu.isEmpty()) { handler.postDelayed(::drawLoop, 100); return }
+            if (drawOnDemand && sceneRenderTimeSeconds != null) {
+                handler.postDelayed(::drawLoop, 16)
+                return
+            }
+        }
         val began = if (timing) System.nanoTime() else 0L
         val uploads = pending.isNotEmpty()
         upload()
         val uploaded = if (timing) System.nanoTime() else 0L
-        /*
-         * An empty scene nothing has changed is not drawn again sixty times a second.
-         *
-         * While a world opens there is nothing to draw, and drawing nothing at the display's rate
-         * is a phone's battery and, on an emulator's software GL, the very core the game's own engine
-         * needed to open the world: on the hosted emulator its opening took four minutes where the
-         * capture's took seventy seconds. Anything sent wakes it; a scene with anything in it is drawn
-         * every frame as before, because water and the clock move without being sent.
-         */
-        if (gpu.isEmpty() && armed.isEmpty() && !changed) { handler.postDelayed(::drawLoop, 100); return }
-        changed = false
         val now = sceneRenderTimeSeconds ?: (System.nanoTime() / 1_000_000_000.0).toFloat()
         val matrices = matrices()
         if (gles3 && sunCastsShadow) drawShadow(matrices.second, now)
@@ -629,12 +631,21 @@ private class GLWorldRenderer(
             armed.clear()
         }
         val swapped = EGL14.eglSwapBuffers(display, eglSurface)
+        changed = !swapped
         if (timing && swapped && gpu.isNotEmpty()) recordDraw(began, uploaded, uploads)
         handler.postDelayed(::drawLoop, 16)
     }
 
     private fun recordDraw(began: Long, uploaded: Long, uploads: Boolean) {
         val done = System.nanoTime()
+        val generation = sceneGeneration.last
+        if (generation > lastSwappedGeneration) {
+            val spacingMs = if (lastSceneSwapAt == 0L) 0L else (done - lastSceneSwapAt) / 1_000_000L
+            android.util.Log.i("AIWorldRenderer",
+                "TV_SCENE_SWAP generation=$generation interval=${spacingMs}ms")
+            lastSwappedGeneration = generation
+            lastSceneSwapAt = done
+        }
         if (reportAt == 0L) reportAt = began
         if (uploads) uploadTimes.add(uploaded - began)
         drawTimes.add(done - uploaded)

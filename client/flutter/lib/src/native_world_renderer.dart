@@ -72,6 +72,7 @@ final class NativeWorldRenderer {
   static Future<NativeWorldRenderer> create({
     required int width,
     required int height,
+    bool drawOnDemand = false,
     MethodChannel? channel,
   }) async {
     final bridge = channel ?? _defaultChannel;
@@ -79,6 +80,7 @@ final class NativeWorldRenderer {
       'width': width,
       'height': height,
       if (tvPlaytestTiming) 'playtestTiming': 1,
+      if (drawOnDemand) 'drawOnDemand': 1,
     });
     if (id == null) {
       throw StateError('Native renderer did not return a texture id');
@@ -212,9 +214,15 @@ final class NativeWorldRenderer {
 
 /// Sizes the native render target to physical pixels while leaving all HUD layout in Flutter.
 final class NativeWorldView extends StatefulWidget {
-  const NativeWorldView({super.key, required this.onCreated, this.onError});
+  const NativeWorldView({
+    super.key,
+    required this.onCreated,
+    this.onError,
+    this.drawOnDemand = false,
+  });
   final FutureOr<void> Function(NativeWorldRenderer renderer) onCreated;
   final ValueChanged<Object>? onError;
+  final bool drawOnDemand;
 
   @override
   State<NativeWorldView> createState() => _NativeWorldViewState();
@@ -267,6 +275,7 @@ final class _NativeWorldViewState extends State<NativeWorldView> {
           final renderer = await NativeWorldRenderer.create(
             width: width,
             height: height,
+            drawOnDemand: widget.drawOnDemand,
           );
           if (!mounted || _retired) {
             await renderer.dispose();
