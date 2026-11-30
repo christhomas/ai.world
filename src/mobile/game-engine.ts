@@ -44,6 +44,8 @@ export interface EngineOptions {
   jobs?: 'host';
   /** The client requests the country picture when its map opens. */
   deferMapPicture?: boolean;
+  /** A legacy renderer uses flat water and needs no coast samples. */
+  coast?: boolean;
 }
 
 function optionsFrom(text: string): EngineOptions {
@@ -54,6 +56,7 @@ function optionsFrom(text: string): EngineOptions {
     || (value.name !== undefined && typeof value.name !== 'string')
     || (value.jobs !== undefined && value.jobs !== 'host')
     || (value.deferMapPicture !== undefined && typeof value.deferMapPicture !== 'boolean')
+    || (value.coast !== undefined && typeof value.coast !== 'boolean')
     || (value.server !== undefined && (typeof value.server !== 'string' || !/^wss?:\/\/[^\s]+$/.test(value.server)))
     || (value.world !== undefined && (typeof value.world !== 'object' || value.world === null
       || Object.values(value.world).some((text) => typeof text !== 'string')))
@@ -297,12 +300,12 @@ export function create(session: string, optionsText: string): { request(text: st
             const ms = p.dtSeconds * 1000;
             // the world and the jobs first, so what they answered is there for the frame to draw
             engineClock.advanceTo(engineClock.now() + ms);
-            const capturing = wantScene;
+            const capturing = wantScene || p.scene === true;
             if (capturing) host.recording.captureNext();
             host.frame(ms);
             wantScene = false;
             const frame = capturing ? host.recording.last : null;
-            const shown = presentation(frame ? json(packets.packet(frame)) : null);
+            const shown = presentation(frame ? json(packets.packet(options.coast === false ? { ...frame, coast: null } : frame)) : null);
             if (!options.deferMapPicture && !mapDrawn) {
               shown.models.mapPicture = json(host.mapPicture());
               mapDrawn = true;

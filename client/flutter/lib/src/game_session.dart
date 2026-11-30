@@ -104,6 +104,9 @@ class GameSession {
   bool _resyncingScene = false;
   bool _drawingMap = false;
   bool _drewScene = false;
+  bool _scenePending = false;
+  final _sceneRate = Stopwatch();
+  int _scenesDrawn = 0;
   /// What the game last said: the HUD, the conversation, the hero, who owns the input.
   final ValueNotifier<Map<String, dynamic>> presentation = ValueNotifier(const {});
   /// A failure the player should be told about, such as a save that could not be written.
@@ -165,6 +168,7 @@ class GameSession {
     // how long the engine took to come up and the world to open, in the device's log: on a slow
     // emulator the two have been minutes apart from one run to the next, and which it was matters
     final opening = Stopwatch()..start();
+    final coast = remoteUrl != null && pipeline != null ? await pipeline.renderer.supportsCoast() : true;
     final engine = await StateEngine.openGame('game:${slot.slot}', {
       'seed': slot.seed, 'kind': slot.kind, 'slot': slot.slot, 'name': slot.name,
       'viewport': {'width': viewport.width, 'height': viewport.height},
@@ -173,6 +177,7 @@ class GameSession {
       'server': ?slot.server,
       'invite': ?invite,
       if (deferMapPicture) 'deferMapPicture': true,
+      if (!coast) 'coast': false,
     }, channel: channel, assets: assets, remoteUrl: remoteUrl, remoteToken: remoteToken);
     final session = GameSession._(slot, engine, saves, world, records, pipeline, sockets, sound ?? NativeSound());
     if (deferMapPicture) session._sinceScene = session.sceneEvery - 1;
@@ -249,7 +254,8 @@ class GameSession {
 
   /// One step of `dt` seconds with what the controls hold, and the frame it drew when one is due.
   Future<Map<String, dynamic>> step(double dt) async {
-    if (++_sinceScene >= sceneEvery) {
+    final hosted = engine.isHosted;
+    if (!hosted && ++_sinceScene >= sceneEvery) {
       _sinceScene = 0;
       _take(await engine.request('resync', {'reason': 'scene'}));
     }
@@ -258,7 +264,8 @@ class GameSession {
     final input = _input;
     // a one-shot action is sent once, however many frames the finger stays down
     if ((input['actions'] as List?)?.isNotEmpty ?? false) _input = {..._input, 'actions': <String>[]};
-    return _take(await engine.request('step', {'tick': _tick, 'dtSeconds': dt, 'renderTimeMs': _time, 'input': input}));
+    return _take(await engine.request('step', {'tick': _tick, 'dtSeconds': dt, 'renderTimeMs': _time, 'input': input,
+      if (hosted && !_scenePending) 'scene': true}));
   }
 
   Map<String, dynamic> _take(Map<String, dynamic> reply) {
@@ -317,7 +324,8 @@ class GameSession {
     final scene = models['scene'];
     if (scene is Map && _pipeline != null && !_closing) {
       final packet = Map<String, dynamic>.from(scene);
-      _sceneDrawing = _sceneDrawing.then((_) => _drawScene(packet));
+      _scenePending = true;
+      _sceneDrawing = _sceneDrawing.then((_) => _drawScene(packet)).whenComplete(() => _scenePending = false);
     }
     presentation.value = state;
     return state;
@@ -328,9 +336,19 @@ class GameSession {
     try {
       final frame = SceneFrame.fromJson(packet, geometryCache: _geometry);
       await _pipeline!.draw(frame);
-      if (kDebugMode && !_drewScene) {
+      if (!_drewScene) {
         _drewScene = true;
         debugPrint('GAME_FIRST_SCENE tick=$_tick');
+      }
+      if (engine.isHosted && !kReleaseMode) {
+        _sceneRate.start();
+        _scenesDrawn++;
+        final ms = _sceneRate.elapsedMilliseconds;
+        if (ms >= 5000) {
+          debugPrint('GAME_SCENE_RATE scenes=$_scenesDrawn interval=${ms}ms tick=$_tick');
+          _sceneRate.reset();
+          _scenesDrawn = 0;
+        }
       }
       if (frame.full) _resyncingScene = false;
     } catch (error) {

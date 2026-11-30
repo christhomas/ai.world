@@ -87,6 +87,8 @@ final class NativeWorldRenderer {
   Future<void> resize(int width, int height) =>
       _invoke('resize', <String, Object>{'width': width, 'height': height});
 
+  Future<bool> supportsCoast() async => await _channel.invokeMethod<bool>('supportsCoast') ?? true;
+
   Future<void> putMesh(RenderMesh mesh) => _invoke('putMesh', _meshMessage(mesh));
 
   static Map<String, Object> _meshMessage(RenderMesh mesh) => <String, Object>{

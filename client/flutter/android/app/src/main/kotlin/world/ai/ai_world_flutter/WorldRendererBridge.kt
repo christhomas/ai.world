@@ -39,6 +39,7 @@ class WorldRendererBridge(
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         try {
             when (call.method) {
+                "supportsCoast" -> result.success(gles3)
                 "create" -> {
                     val width = call.argument<Int>("width") ?: 1
                     val height = call.argument<Int>("height") ?: 1

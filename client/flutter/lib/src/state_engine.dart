@@ -23,6 +23,7 @@ class StateEngine {
   final List<String> _jobReplies = [];
   Object? _jobFailure;
   bool get isRetired => _retired;
+  bool get isHosted => _remote != null;
 
   static Future<StateEngine> open(String session, {Object? savedHero, AssetBundle? assets, MethodChannel? channel}) =>
     _open(session, manifestPath: 'assets/engine/manifest.json', sourcePath: 'assets/engine/engine.js',
