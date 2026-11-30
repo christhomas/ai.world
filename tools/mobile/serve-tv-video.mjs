@@ -1,18 +1,24 @@
 // Direct development session. Chrome runs the game in a private offscreen tab.
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { WebSocket, WebSocketServer } from 'ws';
 
-const { createServer } = await import(createRequire(import.meta.url).resolve('vite'));
+const { build, preview } = await import(createRequire(import.meta.url).resolve('vite'));
 const width = 960, height = 540;
 const token = process.env.TV_GAME_TOKEN;
 if (!token) throw new Error('TV_GAME_TOKEN is required');
 const producerPath = `/capture/${randomUUID()}`;
 const pagePort = Number(process.env.TV_PAGE_PORT ?? '8795');
 const port = Number(process.env.TV_VIDEO_PORT ?? '8794');
-const app = await createServer({ logLevel: 'error', server: { host: '127.0.0.1', port: pagePort, strictPort: true } });
-await app.listen();
+const outDir = await mkdtemp(join(tmpdir(), 'ai-world-video-page-'));
+const pageConfig = { base: '/', logLevel: 'error', build: { outDir, emptyOutDir: true, sourcemap: false } };
+await build(pageConfig);
+const app = await preview({ ...pageConfig, preview: { host: '127.0.0.1', port: pagePort, strictPort: true } });
 
 let browser;
 let viewer = null;
@@ -66,7 +72,8 @@ async function startCapture() {
   await page.goto(`http://127.0.0.1:${pagePort}/?world=road&seed=3`, {
     waitUntil: 'domcontentloaded', timeout: 65_000,
   });
-  await page.waitForFunction(() => window.__rig?.canvas && window.__rig.lastFrame().triangles > 1000, null, { timeout: 65_000 });
+  await page.waitForFunction(() => document.querySelector('#gameContainer canvas') && document.querySelector('#loading').style.display === 'none',
+    null, { timeout: 65_000 });
   console.log('The offscreen game is drawing');
   const cdp = await page.context().newCDPSession(page);
   const endpoint = `ws://127.0.0.1:${port}${producerPath}`;
@@ -117,6 +124,7 @@ async function startCapture() {
 listener.on('connection', (socket, request) => {
   if (request.url === producerPath) {
     producer = socket;
+    viewer.send(JSON.stringify({ width, height }));
     socket.on('message', (bytes, binary) => {
       if (!binary || viewer?.readyState !== WebSocket.OPEN) return;
       if (viewer.bufferedAmount > 1_048_576) { viewer.close(1011, 'Video fell behind'); return; }
@@ -125,7 +133,6 @@ listener.on('connection', (socket, request) => {
     socket.on('close', () => { producer = null; viewer?.close(1011, 'Video capture stopped'); });
   } else {
     viewer = socket;
-    socket.send(JSON.stringify({ width, height }));
     socket.on('message', (bytes, binary) => {
       if (binary || bytes.length > 4096) return;
       try { setInput(socket, JSON.parse(bytes.toString()).input); } catch { socket.close(1008); }
@@ -146,4 +153,15 @@ listener.on('connection', (socket, request) => {
   }
   socket.on('error', () => socket.terminate());
 });
+await once(listener, 'listening');
 console.log('TV H.264 host is listening on loopback');
+
+async function close() {
+  for (const socket of listener.clients) socket.terminate();
+  listener.close();
+  await browser?.close();
+  await app.close();
+  await rm(outDir, { recursive: true, force: true });
+}
+process.once('SIGTERM', () => void close());
+process.once('SIGINT', () => void close());
