@@ -68,6 +68,8 @@ async function startCapture() {
       '--auto-select-tab-capture-source-by-title=AI World'],
   });
   page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
+  // Keep shadows at a smaller map size so moving the camera has room to meet the stream cadence.
+  await page.addInitScript(() => localStorage.setItem('ai.world/quality', 'medium'));
   page.on('pageerror', (error) => console.error(`Offscreen game: ${error.message}`));
   await page.goto(`http://127.0.0.1:${pagePort}/?world=road&seed=3`, {
     waitUntil: 'domcontentloaded', timeout: 65_000,
@@ -82,7 +84,7 @@ async function startCapture() {
     awaitPromise: true, userGesture: true, returnByValue: true,
     expression: `(async (endpoint) => {
       const capture = await navigator.mediaDevices.getDisplayMedia({preferCurrentTab:true, audio:false,
-        video:{displaySurface:'browser',width:innerWidth,height:innerHeight,frameRate:{ideal:35,max:35}}});
+        video:{displaySurface:'browser',width:innerWidth,height:innerHeight,frameRate:{ideal:38,max:38}}});
       const track = capture.getVideoTracks()[0];
       if (track.getSettings().displaySurface !== 'browser') {
         track.stop();
@@ -97,7 +99,7 @@ async function startCapture() {
         chunk.copyTo(bytes);
         socket.send(bytes);
       }, error(){socket.close();}});
-      encoder.configure({codec:'avc1.42001f',width:innerWidth,height:innerHeight,framerate:35,bitrate:2500000,
+      encoder.configure({codec:'avc1.42001f',width:innerWidth,height:innerHeight,framerate:38,bitrate:2500000,
         avc:{format:'annexb'},latencyMode:'realtime'});
       let sent = 0;
       (async () => {
@@ -106,7 +108,7 @@ async function startCapture() {
             const {value,done} = await reader.read();
             if (done) break;
             if (encoder.encodeQueueSize < 3 && socket.bufferedAmount < 524288) {
-              encoder.encode(value,{keyFrame:sent++%35===0});
+              encoder.encode(value,{keyFrame:sent++%38===0});
             }
             value.close();
           }
