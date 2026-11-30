@@ -175,8 +175,6 @@ private data class Mesh(val vertices: FloatArray, val indices: IntArray,
     val renderOrder: Int, val transparent: Boolean)
 private data class GpuPart(val vertex: Int, val index: Int, val count: Int)
 private data class MeshTransform(val world: FloatArray, val normal: FloatArray, val mirrored: Boolean)
-private val IDENTITY_MODEL = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
-private val IDENTITY_NORMAL = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
 private data class GpuMesh(val parts: List<GpuPart>,
     val castShadow: Boolean, val receiveShadow: Boolean, val opacity: Float, val emissive: FloatArray,
     val blend: String, val depthWrite: Boolean, val depthTest: Boolean, val doubleSided: Boolean, val backSide: Boolean,
@@ -701,6 +699,7 @@ private class GLWorldRenderer(
                 val distance = dx * dx + dy * dy + dz * dz
                 if (mesh.transparent) -distance else distance
             })
+        val useModelLocation = if (gles3) -1 else GLES30.glGetUniformLocation(activeProgram, "uUseModel")
         val modelLocation = if (gles3) -1 else GLES30.glGetUniformLocation(activeProgram, "uModel")
         val normalLocation = if (gles3) -1 else GLES30.glGetUniformLocation(activeProgram, "uModelNormal")
         var previousTransform: MeshTransform? = null
@@ -717,8 +716,11 @@ private class GLWorldRenderer(
                 if (!gles3) {
                     val transform = mesh.transform
                     if (firstModel || transform !== previousTransform) {
-                        GLES30.glUniformMatrix4fv(modelLocation, 1, false, transform?.world ?: IDENTITY_MODEL, 0)
-                        GLES30.glUniformMatrix3fv(normalLocation, 1, false, transform?.normal ?: IDENTITY_NORMAL, 0)
+                        GLES30.glUniform1i(useModelLocation, if (transform == null) 0 else 1)
+                        if (transform != null) {
+                            GLES30.glUniformMatrix4fv(modelLocation, 1, false, transform.world, 0)
+                            GLES30.glUniformMatrix3fv(normalLocation, 1, false, transform.normal, 0)
+                        }
                         GLES30.glFrontFace(if (transform?.mirrored == true) GLES30.GL_CW else GLES30.GL_CCW)
                         previousTransform = transform
                         firstModel = false

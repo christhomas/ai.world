@@ -41,6 +41,7 @@ precision highp float;
 attribute vec3 aPosition, aNormal, aColor, aPivot;
 attribute float aMaterial, aJoint;
 uniform mat4 uMvp;
+uniform bool uUseModel;
 uniform mat4 uModel;
 uniform mat3 uModelNormal;
 uniform float uTime;
@@ -69,8 +70,13 @@ vec3 lit(vec3 n, vec3 p) {
     return aColor * light * 0.318309886;
 }
 void main() {
-    vec3 p = (uModel * vec4(animate(aPosition, aJoint, aPivot, uTime), 1.0)).xyz;
-    vec3 n = normalize(uModelNormal * aNormal);
+    vec3 p = animate(aPosition, aJoint, aPivot, uTime);
+    vec3 n = aNormal;
+    if (uUseModel) {
+        p = (uModel * vec4(p, 1.0)).xyz;
+        n = uModelNormal * n;
+    }
+    n = normalize(n);
     vWorld = p;
     vMaterial = aMaterial;
     vFront = aMaterial > 2.5 ? aColor : lit(n, p);
