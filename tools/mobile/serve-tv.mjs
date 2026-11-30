@@ -1,6 +1,7 @@
 // A TV owns its renderer and saves. This loopback endpoint owns each connected game's engine.
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { endianness } from 'node:os';
 import { runInNewContext } from 'node:vm';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -8,6 +9,12 @@ import { jobThread } from '../mobile-frame-proof/job-thread.mjs';
 
 const MAX_WIRE = 32 * 1024 * 1024;
 const MAX_WORLD_PARCEL = 1024 * 1024;
+const littleEndian = endianness() === 'LE';
+
+function packInstanceMatrices(matrices) {
+  const bytes = Buffer.from(matrices.buffer, matrices.byteOffset, matrices.byteLength);
+  return 'f32le:' + (littleEndian ? bytes : Buffer.from(bytes).swap32()).toString('base64');
+}
 
 /** The development host may own one explicitly configured world link on the simulation worker. */
 function worldLink(address, events) {
@@ -48,7 +55,7 @@ if (!isMainThread) {
   let opened = false;
   parentPort.on('message', (text) => {
     if (!opened) {
-      const { session, options } = JSON.parse(text);
+      const { session, options, instanceMatrixEncoding } = JSON.parse(text);
       if (typeof session !== 'string' || !session.length || session.length > 256 || !options || typeof options !== 'object') {
         throw new Error('Invalid game handshake');
       }
@@ -57,7 +64,8 @@ if (!isMainThread) {
       if (hostedWorld && options.server === hostedWorld) {
         sandbox.worldLink = (address, events) => address === hostedWorld ? worldLink(address, events) : null;
       }
-      run('globalThis.engine = AiWorldGameEngine.create(session, options, globalThis.worldLink)');
+      if (instanceMatrixEncoding === 'f32le') sandbox.packInstances = packInstanceMatrices;
+      run('globalThis.engine = AiWorldGameEngine.create(session, options, globalThis.worldLink, globalThis.packInstances)');
       opened = true;
       parentPort.postMessage(JSON.stringify({ version: 1, sourceSha }));
       return;

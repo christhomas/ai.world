@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 /// A packet is unusable until the engine supplies a fresh full scene.
 final class SceneResyncRequired extends FormatException {
   const SceneResyncRequired(super.message);
@@ -69,7 +72,7 @@ final class SceneGeometryCache {
           final node = Map<String, dynamic>.from(raw);
           final key = _key(node);
           if (!touched.add(key)) throw SceneResyncRequired('Duplicate scene node $key');
-          records[key] = node;
+          records[key] = _unpackInstances(node);
         }
         for (final raw in changes) {
           final change = Map<String, dynamic>.from(raw);
@@ -81,7 +84,7 @@ final class SceneGeometryCache {
               (!change.containsKey('world') && !change.containsKey('visible') && !change.containsKey('instanceMatrices'))) {
             throw const SceneResyncRequired('Invalid node change');
           }
-          records[key] = {...records[key]!, ...change};
+          records[key] = {...records[key]!, ..._unpackInstances(change)};
         }
         order = json['order'] == null ? List.of(_order) : (json['order'] as List).cast<String>().toList();
         if (order.length != records.length || order.toSet().length != order.length || order.any((key) => !records.containsKey(key))) {
@@ -135,6 +138,27 @@ final class SceneGeometryCache {
       throw const SceneResyncRequired('Invalid stable scene node id');
     }
     return part == null ? '$id' : '$id.$part';
+  }
+
+  static Map<String, dynamic> _unpackInstances(Map<String, dynamic> node) {
+    final packed = node['instanceMatrices'];
+    if (packed is! String || !packed.startsWith('f32le:')) return node;
+    final bytes = base64Decode(packed.substring(6));
+    if (bytes.lengthInBytes % (16 * Float32List.bytesPerElement) != 0) {
+      throw const SceneResyncRequired('Invalid packed instance transforms');
+    }
+    final length = bytes.lengthInBytes ~/ Float32List.bytesPerElement;
+    if (Endian.host == Endian.little && bytes.offsetInBytes % Float32List.bytesPerElement == 0) {
+      node['instanceMatrices'] = bytes.buffer.asFloat32List(bytes.offsetInBytes, length);
+    } else {
+      final data = ByteData.sublistView(bytes);
+      final matrices = Float32List(length);
+      for (var i = 0; i < length; i++) {
+        matrices[i] = data.getFloat32(i * Float32List.bytesPerElement, Endian.little);
+      }
+      node['instanceMatrices'] = matrices;
+    }
+    return node;
   }
 
   static void _matrix(Object? raw) {

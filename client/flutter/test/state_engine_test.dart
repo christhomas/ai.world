@@ -53,7 +53,7 @@ void main() {
     await game.request('start', {'mode': 'local', 'world': 'slot'});
     await game.request('resync', {'reason': 'scene'});
     await game.dispose();
-    expect(calls.first, {'session': 'game:hosted', 'options': {'seed': 3}});
+    expect(calls.first, {'session': 'game:hosted', 'options': {'seed': 3}, 'instanceMatrixEncoding': 'f32le'});
     expect(calls.skip(1).map((wire) => wire['type']), ['start', 'resync']);
   });
 

@@ -78,6 +78,42 @@ void main() {
     }
   });
 
+  test('hosted Float32 instance transforms survive full packets and deltas', () {
+    const identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    String pack(List<double> values) {
+      final bytes = ByteData(values.length * 4);
+      for (var i = 0; i < values.length; i++) {
+        bytes.setFloat32(i * 4, values[i], Endian.little);
+      }
+      return 'f32le:${base64Encode(bytes.buffer.asUint8List())}';
+    }
+    final cache = SceneGeometryCache();
+    final frame = {
+      'camera': {'orthographic': true, 'projection': identity, 'world': identity},
+      'nodes': <Object>[],
+    };
+    final common = {'version': 1, 'removed': <String>[], 'released': <String>[], 'geometries': <String, Object>{}};
+    final full = SceneFrame.fromJson({
+      ...common, 'full': true, 'generation': 1, 'order': ['1'], 'changes': <Object>[],
+      'frame': {...frame, 'nodes': [{
+        'id': 1, 'parent': null, 'kind': 'instances', 'visible': true, 'world': identity,
+        'instanceMatrices': pack(identity),
+      }]},
+    }, geometryCache: cache);
+    expect(full.nodes.single['instanceMatrices'], isA<Float32List>());
+    expect(full.nodes.single['instanceMatrices'], identity);
+    final moved = [...identity]..[12] = 3.125;
+    Map<String, dynamic> delta(int generation, String instances) => {
+      ...common, 'full': false, 'generation': generation, 'frame': frame,
+      'changes': [{'id': 1, 'instanceMatrices': instances}],
+    };
+    expect(SceneFrame.fromJson(delta(2, pack(moved)), geometryCache: cache)
+      .nodes.single['instanceMatrices'], moved);
+    expect(() => SceneFrame.fromJson(delta(3, 'f32le:AA=='), geometryCache: cache),
+      throwsA(isA<SceneResyncRequired>()));
+    expect(cache.needsResync, isTrue);
+  });
+
   test('a neutral game frame drives native camera, lights, coast, cutaway and geometry', () async {
     const channel = MethodChannel('world.ai/scene-test');
     final calls = <MethodCall>[];

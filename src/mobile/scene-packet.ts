@@ -3,7 +3,9 @@ import { expandForFlutter } from '../render/flutter-frame';
 
 type Node = FrameDescription['nodes'][number];
 type Wire = Record<string, unknown>;
-type NodeChange = Pick<Node, 'id' | 'part'> & Partial<Pick<Node, 'world' | 'visible' | 'instanceMatrices'>>;
+type NodeChange = Pick<Node, 'id' | 'part'> & Partial<Pick<Node, 'world' | 'visible'>>
+  & { instanceMatrices?: Node['instanceMatrices'] | string };
+export type PackInstanceMatrices = (matrices: Float32Array) => string;
 const keyOf = (node: Pick<Node, 'id' | 'part'>) => node.part === undefined ? `${node.id}` : `${node.id}.${node.part}`;
 const same = (value: unknown): string => JSON.stringify(value, plainArrays);
 
@@ -50,7 +52,8 @@ export class ScenePackets {
   private nodes = new Map<string, { shape: string; world: string; visible: boolean; instances: string }>();
   private order: string[] = [];
 
-  constructor(private readonly budget = 300_000, private readonly keep = 4) {}
+  constructor(private readonly budget = 300_000, private readonly keep = 4,
+    private readonly packInstances?: PackInstanceMatrices) {}
 
   /** Geometry this many numbers large is sent in one packet at most. */
   get numbersPerPacket(): number { return this.budget; }
@@ -91,8 +94,12 @@ export class ScenePackets {
       }
       kept[at] = key;
       order.push(key);
+      if (this.packInstances && ArrayBuffer.isView(node.instanceMatrices)) {
+        rest.instanceMatrices = this.packInstances(node.instanceMatrices);
+      }
       const { world, visible, instanceMatrices, ...shape } = rest;
-      const snapshot = { shape: same(shape), world: same(world), visible: node.visible, instances: same(instanceMatrices ?? null) };
+      const snapshot = { shape: same(shape), world: same(world), visible: node.visible,
+        instances: typeof instanceMatrices === 'string' ? instanceMatrices : same(instanceMatrices ?? null) };
       next.set(key, snapshot);
       const before = this.nodes.get(key);
       if (this.full || !before || before.shape !== snapshot.shape
@@ -101,7 +108,9 @@ export class ScenePackets {
         const change: NodeChange = { id: node.id, ...(node.part === undefined ? {} : { part: node.part }) };
         if (before.world !== snapshot.world) change.world = node.world;
         if (before.visible !== visible) change.visible = node.visible;
-        if (before.instances !== snapshot.instances) change.instanceMatrices = node.instanceMatrices;
+        if (before.instances !== snapshot.instances) {
+          change.instanceMatrices = typeof instanceMatrices === 'string' ? instanceMatrices : node.instanceMatrices;
+        }
         if (change.world !== undefined || change.visible !== undefined || change.instanceMatrices !== undefined) changes.push(change);
       }
     }

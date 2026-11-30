@@ -67,6 +67,20 @@ describe('node changes on the local scene channel', () => {
     expect(wire(packets, frame([actor])).changes).toEqual([]);
   });
 
+  it('keeps exact Float32 transforms in negotiated full scenes and deltas', () => {
+    const pack = (matrices: Float32Array) => 'f32le:' +
+      Buffer.from(matrices.buffer, matrices.byteOffset, matrices.byteLength).toString('base64');
+    const packets = new ScenePackets(undefined, undefined, pack);
+    const matrices = new Float32Array([...identity, ...identity]).subarray(16);
+    const actor = mesh(1, { kind: 'instances', instanceMatrices: matrices });
+    expect(wire(packets, frame([actor])).frame.nodes[0].instanceMatrices).toBe(pack(matrices));
+    matrices[12] = 3.125;
+    const moved = wire(packets, frame([actor]));
+    expect(moved.changes).toEqual([{ id: 1, instanceMatrices: pack(matrices) }]);
+    expect(wire(packets, frame([actor])).changes).toEqual([]);
+    expect(wire(new ScenePackets(), frame([actor])).frame.nodes[0].instanceMatrices).toEqual(Array.from(matrices));
+  });
+
   it('keeps parents and expanded parts stable through insertion, removal and reordering', () => {
     const packets = new ScenePackets();
     const parent = mesh(10, { kind: 'group' }), child = mesh(11, { parent: 0 });

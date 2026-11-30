@@ -511,7 +511,8 @@ bool _sameMeshValue(Object? before, Object? after) {
 }
 
 List<double> _numbers(Object? values) =>
-    (values as List).map((value) => (value as num).toDouble()).toList();
+    values is Float32List ? values :
+      (values as List).map((value) => (value as num).toDouble()).toList();
 
 List<double> _multiply(List<double> a, List<double> b) =>
     List<double>.generate(16, (index) {
