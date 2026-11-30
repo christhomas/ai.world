@@ -3,6 +3,7 @@ import {
   HOST_CONTRACT_VERSION, RequestGate, parkedInput, type HostResult, type Json, type NormalizedInput,
 } from '../../shared/mobile/host-contract';
 import { composeGame, type GameHandle } from '../game/compose';
+import type { WorldLinkFactory } from '../game/portable-online';
 import { PLAYER_ACTION_KEYS, type PlayerAction } from '../game/player-actions';
 import { headlessGame, type HeadlessGame } from '../platform/headless-game';
 import { savedInMemory } from '../save/memory';
@@ -143,7 +144,8 @@ const json = (value: unknown): Json => JSON.parse(JSON.stringify(value, plainArr
  *   everything it was sent;
  * - `dispose` saves nothing more and lets everything go.
  */
-export function create(session: string, optionsText: string): { request(text: string): string; deliverJobs(text: string): void } {
+export function create(session: string, optionsText: string, worldLink?: WorldLinkFactory):
+    { request(text: string): string; deliverJobs(text: string): void } {
   const options = optionsFrom(optionsText);
   const gate = new RequestGate(session);
   const store = savedInMemory();
@@ -277,7 +279,7 @@ export function create(session: string, optionsText: string): { request(text: st
           host = headlessGame({ viewport: options.viewport, clock: engineClock, now: () => engineClock.now(),
             random: Math.random, name: options.name, vault: world,
             jobs: jobs ?? undefined,
-            server: options.server ? { url: options.server, link: parcels.connect } : undefined });
+            server: options.server ? { url: options.server, link: worldLink ?? parcels.connect } : undefined });
           game = composeGame({ store, slotKey: options.slot, seed: options.seed, world: options.kind,
             saved: options.invite ? joinNamed(options.invite, options.saved) : options.saved,
             worldName: options.invite?.name }, host.platform);

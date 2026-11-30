@@ -13,6 +13,7 @@ import 'native_world_renderer.dart';
 import 'network/world_socket_link.dart';
 import 'scene_frame.dart';
 import 'state_engine.dart';
+import 'tv_playtest_timing.dart';
 import 'storage/checkpoint_store.dart';
 
 /// Which game: the world it is played in and the slot it is kept in.
@@ -106,6 +107,7 @@ class GameSession {
   bool _drewScene = false;
   bool _scenePending = false;
   final _sceneRate = Stopwatch();
+  final _parseTiming = tvPlaytestTiming ? TvPlaytestTiming('scene') : null;
   int _scenesDrawn = 0;
   /// What the game last said: the HUD, the conversation, the hero, who owns the input.
   final ValueNotifier<Map<String, dynamic>> presentation = ValueNotifier(const {});
@@ -334,7 +336,10 @@ class GameSession {
   Future<void> _drawScene(Map<String, dynamic> packet) async {
     if (_closing || _closed) return;
     try {
+      final timing = _parseTiming;
+      final began = timing?.now;
       final frame = SceneFrame.fromJson(packet, geometryCache: _geometry);
+      if (timing != null) timing.record('resolve', timing.now - began!);
       await _pipeline!.draw(frame);
       if (!_drewScene) {
         _drewScene = true;

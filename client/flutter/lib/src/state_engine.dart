@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/services.dart';
 import 'host_contract.dart';
+import 'tv_playtest_timing.dart';
 
 /// An owned bundled engine in the app's own JavaScript VM: the hero alone (`open`), or the whole
 /// shared game (`openGame`, #563). Requests and replies are the shared host contract either way.
@@ -99,6 +100,9 @@ class StateEngine {
     final value = validateHostRequest({'version': hostContractVersion, 'session': session,
       'sequence': sequence, 'id': 'request:$sequence', 'type': type, 'payload': payload});
     _sequence++;
+    final timing = _remote?.timing;
+    final queuedAt = timing?.now;
+    final stage = type == 'step' && payload['scene'] == true ? 'scene' : type;
     final result = _tail.then((_) async {
       if (_retired) throw StateError('Engine retired');
       if (_jobFailure != null) throw StateError('Background game jobs failed: $_jobFailure');
@@ -107,11 +111,18 @@ class StateEngine {
       _jobReplies.clear();
       final wire = jsonEncode(value);
       final remote = _remote;
+      final sentAt = timing?.now;
       final text = remote != null ? await remote.request(wire) : await _channel.invokeMethod<String>('request', {
         'token': _token, 'request': wire, 'jobs': ?jobs,
       });
       if (_retired) throw StateError('Engine retired');
+      final receivedAt = timing?.now;
       final reply = jsonDecode(text ?? '') as Map<String, dynamic>;
+      if (timing != null) {
+        timing.record('${stage}_queue', sentAt! - queuedAt!);
+        timing.record('${stage}_reply', receivedAt! - sentAt);
+        timing.record('${stage}_decode', timing.now - receivedAt);
+      }
       if (reply['version'] != hostContractVersion || reply['session'] != session ||
           reply['sequence'] != sequence || reply['requestId'] != value['id'] ||
           !const ['result', 'error'].contains(reply['type']) || reply['payload'] is! Map) {
@@ -167,6 +178,7 @@ class _RemoteEngine {
   _RemoteEngine(this.socket) : replies = StreamIterator(socket);
   final WebSocket socket;
   final StreamIterator<dynamic> replies;
+  final timing = tvPlaytestTiming ? TvPlaytestTiming('requests') : null;
 
   static Future<_RemoteEngine> connect(String address, String? token) async {
     final url = Uri.tryParse(address);

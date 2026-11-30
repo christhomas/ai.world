@@ -30,6 +30,8 @@ binds to loopback and defaults to port 8792. Use `adb reverse tcp:8792 tcp:8792`
 development connection. Build the APK with `--dart-define-from-file` pointing to a private JSON
 file containing `TV_GAME_HOST` (`ws://127.0.0.1:8792/game` for the development tunnel) and
 `TV_GAME_TOKEN`. Android TV requires a host connection. Phone and tablet builds still run locally.
+Set `TV_GAME_WORLD` on the host to the shared world's WebSocket address from the invite.
+Matching sessions open their shared-world connection on the Ryzen, alongside the game engine.
 
 For hardware video playtests, run `node tools/mobile/serve-tv-video.mjs` on the Ryzen with its
 render device available to Chromium. Set `TV_GAME_TOKEN` privately and set

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:typed_data';
+import 'tv_playtest_timing.dart';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -77,6 +78,7 @@ final class NativeWorldRenderer {
     final id = await bridge.invokeMethod<int>('create', <String, int>{
       'width': width,
       'height': height,
+      if (tvPlaytestTiming) 'playtestTiming': 1,
     });
     if (id == null) {
       throw StateError('Native renderer did not return a texture id');

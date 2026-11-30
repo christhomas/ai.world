@@ -6,6 +6,7 @@ import 'colour.dart';
 import 'native_world_renderer.dart';
 import 'render_mesh.dart';
 import 'scene_geometry_cache.dart';
+import 'tv_playtest_timing.dart';
 export 'scene_geometry_cache.dart';
 
 /// Dart's consumer of the engine-owned FrameDescription in src/core/scene.ts.
@@ -124,6 +125,7 @@ final class FlutterFramePipeline {
   final NativeWorldRenderer renderer;
   final Set<String> _mounted = <String>{};
   final Map<String, Object> _fingerprints = <String, Object>{};
+  final _timing = tvPlaytestTiming ? TvPlaytestTiming('submit') : null;
 
   Future<void> _drawing = Future<void>.value();
   bool _needsFull = true;
@@ -136,6 +138,8 @@ final class FlutterFramePipeline {
   }
 
   Future<void> _draw(SceneFrame frame) async {
+    final timing = _timing;
+    final began = timing?.now;
     if (frame.generation != null && _needsFull && !frame.full) {
       throw const SceneResyncRequired('Native renderer needs a full scene');
     }
@@ -220,11 +224,17 @@ final class FlutterFramePipeline {
     }
     final removed = _mounted.difference(next).toList();
     if (frame.generation case final generation?) {
+      final prepared = timing?.now;
       await renderer.applyScene(generation: generation, full: frame.full,
         projection: Float32List.fromList(projection), world: Float32List.fromList(world),
         background: frame.background ?? 0x080b18, renderTimeMs: frame.renderTimeMs,
         fog: frame.fog, coast: frame.coast, nodes: lights, cutaway: cutaway,
         meshes: uploads, removed: frame.full ? [] : removed, meshIds: next.toList());
+      if (timing != null) {
+        final ready = timing.now;
+        timing.record('bake', prepared! - began!);
+        timing.record('native', ready - prepared);
+      }
     } else {
       await renderer.setSceneFrame(projection: Float32List.fromList(projection), world: Float32List.fromList(world),
         background: frame.background ?? 0x080b18, renderTimeMs: frame.renderTimeMs,

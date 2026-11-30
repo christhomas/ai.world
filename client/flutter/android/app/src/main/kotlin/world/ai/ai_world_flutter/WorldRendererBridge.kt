@@ -46,7 +46,8 @@ class WorldRendererBridge(
                     val entry = textures.createSurfaceTexture()
                     try {
                         entry.surfaceTexture().setDefaultBufferSize(width, height)
-                        renderers[entry.id()] = GLWorldRenderer(entry, width, height, gles3)
+                        val timing = call.argument<Int>("playtestTiming") == 1
+                        renderers[entry.id()] = GLWorldRenderer(entry, width, height, gles3, timing)
                         result.success(entry.id())
                     } catch (failure: Throwable) {
                         entry.release()
@@ -199,6 +200,7 @@ private class GLWorldRenderer(
     width: Int,
     height: Int,
     private val gles3: Boolean,
+    private val timing: Boolean,
 ) {
     private val thread = HandlerThread("ai-world-gles-${entry.id()}").apply { start() }
     private val handler = Handler(thread.looper)
@@ -207,6 +209,9 @@ private class GLWorldRenderer(
     private val gpu = linkedMapOf<String, GpuMesh>()
     private var viewportWidth = width
     private var viewportHeight = height
+    private var reportAt = 0L
+    private val uploadTimes = mutableListOf<Long>()
+    private val drawTimes = mutableListOf<Long>()
     private var program = 0
     private var shadowProgram = 0
     private var shadowTexture = 0
@@ -530,7 +535,10 @@ private class GLWorldRenderer(
     private fun drawLoop() {
         if (!running) return
         if (!sceneValid) { handler.postDelayed(::drawLoop, 16); return }
+        val began = if (timing) System.nanoTime() else 0L
+        val uploads = pending.isNotEmpty()
         upload()
+        val uploaded = if (timing) System.nanoTime() else 0L
         /*
          * An empty scene nothing has changed is not drawn again sixty times a second.
          *
@@ -582,8 +590,30 @@ private class GLWorldRenderer(
             for (reply in armed) if (snapshots.remove(reply)) reply(shot)
             armed.clear()
         }
-        EGL14.eglSwapBuffers(display, eglSurface)
+        val swapped = EGL14.eglSwapBuffers(display, eglSurface)
+        if (timing && swapped && gpu.isNotEmpty()) recordDraw(began, uploaded, uploads)
         handler.postDelayed(::drawLoop, 16)
+    }
+
+    private fun recordDraw(began: Long, uploaded: Long, uploads: Boolean) {
+        val done = System.nanoTime()
+        if (reportAt == 0L) reportAt = began
+        if (uploads) uploadTimes.add(uploaded - began)
+        drawTimes.add(done - uploaded)
+        val ms = (done - reportAt) / 1_000_000L
+        if (ms < 5000) return
+        fun summary(times: MutableList<Long>): String {
+            if (times.isEmpty()) return "-"
+            times.sort()
+            val median = times[times.size / 2] / 1_000_000L
+            val p95 = times[(times.size * 95 + 99) / 100 - 1] / 1_000_000L
+            return "${times.size}x/${median}ms/${p95}ms"
+        }
+        android.util.Log.i("AIWorldRenderer",
+            "TV_PIPELINE gl ${viewportWidth}x${viewportHeight} ${ms}ms draw=${summary(drawTimes)} upload=${summary(uploadTimes)}")
+        reportAt = done
+        drawTimes.clear()
+        uploadTimes.clear()
     }
 
     /**
