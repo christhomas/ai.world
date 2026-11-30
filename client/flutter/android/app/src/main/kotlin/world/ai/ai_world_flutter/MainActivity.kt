@@ -12,6 +12,7 @@ class MainActivity : FlutterActivity() {
     private var stateEngineBridge: StateEngineBridge? = null
     private var soundBridge: SoundBridge? = null
     private var photoShareBridge: PhotoShareBridge? = null
+    private var videoBridge: VideoBridge? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -22,6 +23,7 @@ class MainActivity : FlutterActivity() {
         stateEngineBridge = StateEngineBridge(flutterEngine.dartExecutor.binaryMessenger, applicationContext)
         soundBridge = SoundBridge(flutterEngine.dartExecutor.binaryMessenger)
         photoShareBridge = PhotoShareBridge(this, flutterEngine.dartExecutor.binaryMessenger)
+        videoBridge = VideoBridge(flutterEngine.dartExecutor.binaryMessenger, flutterEngine.renderer)
     }
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
@@ -48,6 +50,8 @@ class MainActivity : FlutterActivity() {
         stateEngineBridge = null
         rendererBridge?.dispose()
         rendererBridge = null
+        videoBridge?.dispose()
+        videoBridge = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 }

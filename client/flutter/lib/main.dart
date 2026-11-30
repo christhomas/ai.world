@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'ai_world_flutter.dart';
 import 'src/app_shell.dart';
 import 'src/shell/ledger_fonts.dart';
+import 'src/tv_video.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -28,6 +29,7 @@ class AiWorldClient extends StatelessWidget {
   static const sceneFeed = String.fromEnvironment('SCENE_FEED_URL');
   static const tvGameHost = String.fromEnvironment('TV_GAME_HOST');
   static const tvGameToken = String.fromEnvironment('TV_GAME_TOKEN');
+  static const tvVideoHost = String.fromEnvironment('TV_VIDEO_HOST');
 
   /// The player's own text size, as far as a phone held sideways has room for it (#578): smaller
   /// as asked, and larger by up to a third, which is what the HUD and the books are laid out to take.
@@ -39,8 +41,9 @@ class AiWorldClient extends StatelessWidget {
   Widget build(BuildContext context) => const MaterialApp(
     debugShowCheckedModeBanner: false,
     builder: readable,
-    home: Scaffold(body: sceneFeed == '' ? AppShell(tvGameHost: tvGameHost,
-      tvGameToken: tvGameToken == '' ? null : tvGameToken) : _WorldFeed()),
+    home: Scaffold(body: tvVideoHost != '' ? TvVideo(address: tvVideoHost, token: tvGameToken)
+      : sceneFeed == '' ? AppShell(tvGameHost: tvGameHost,
+        tvGameToken: tvGameToken == '' ? null : tvGameToken) : _WorldFeed()),
   );
 }
 
