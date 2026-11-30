@@ -52,11 +52,11 @@ class GameSlot {
 typedef ParcelSocketFactory = ParcelSocket Function(Uri url,
     {required void Function() onOpen, required void Function(Object parcel) onMessage, required void Function(String why) onClose});
 
-/// The app's own socket. Only a debug build may reach a world without TLS, and then only on this
-/// machine or the local network; a release build speaks `wss` or nothing.
+/// Debug builds can reach local worlds. A TV profile playtest can also use its loopback tunnel.
 ParcelSocket nativeParcelSocket(Uri url,
     {required void Function() onOpen, required void Function(Object parcel) onMessage, required void Function(String why) onClose}) =>
-  NativeWorldSocketLink(config: WorldSocketConfig(endpoint: url, allowInsecureDevelopment: kDebugMode),
+  NativeWorldSocketLink(config: WorldSocketConfig(endpoint: url, allowInsecureDevelopment: kDebugMode ||
+      (kProfileMode && const bool.fromEnvironment('TV_SHARED_PLAYTEST') && url.host == '127.0.0.1')),
     onOpen: onOpen, onMessage: onMessage, onClose: onClose, onStatus: (_) {});
 
 /// Nothing held: the input the session sends when nobody is touching anything.
