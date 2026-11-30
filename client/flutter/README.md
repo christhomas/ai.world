@@ -39,6 +39,19 @@ buttons and joystick axes.
 
 Use the D-pad or left stick to move focus in menus, and A or remote OK to select.
 
+For agent-driven playtests, open AI World on the TV and connect an MCP client to this local
+stdio server on the machine with the existing ADB connection:
+
+```sh
+uv run --script tools/mobile/tv_mcp.py --serial "$AI_WORLD_TV_SERIAL"
+```
+
+Add `--sudo-adb` if the existing trusted ADB server runs as root. With the MCP Python SDK
+installed you can also run the script with Python directly. The server can check installation,
+capture the game screen, read accessible labels, and send remote buttons, taps and swipes.
+All screen reads and inputs require AI World to have focus. Use a swipe across the world view
+to drive the game's touch stick and take before-and-after screenshots for a bug report.
+
 ## The development scene feed
 
 For renderer work only, the app can follow a game running in a desktop browser instead:
