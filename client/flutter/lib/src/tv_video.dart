@@ -57,7 +57,10 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
       if (address == null || (address.scheme != 'wss' && !(address.scheme == 'ws' && address.host == '127.0.0.1'))) {
         throw const FormatException('Use the paired TV connection');
       }
-      final socket = await WebSocket.connect(widget.address, headers: {'Authorization': 'Bearer ${widget.token}'});
+      final socket = await WebSocket.connect(widget.address, headers: {
+        'Authorization': 'Bearer ${widget.token}',
+        'X-AI-World-Video-Timestamps': '1',
+      });
       if (!mounted) { await socket.close(); return; }
       _lastMotion = null;
       _socket = socket;
@@ -65,8 +68,12 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
         if (!mounted) break;
         if (data is String) {
           final message = jsonDecode(data) as Map;
-          final size = {'width': message['width'] as int, 'height': message['height'] as int};
-          await _video.invokeMethod<void>('open', size);
+          await _video.invokeMethod<void>('open', {
+            'width': message['width'] as int,
+            'height': message['height'] as int,
+            'fps': message['fps'],
+            'timestamps': message['timestamps'] == true,
+          });
           if (!mounted) break;
           setState(() => _ready = true);
         } else if (data is List<int>) {

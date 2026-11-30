@@ -17,21 +17,37 @@ const video = join(folder, 'capture.h264');
 const png = join(folder, 'decoded.png');
 const stream = createWriteStream(video, { mode: 0o600 });
 const written = once(stream, 'finish');
-const connection = new WebSocket(`ws://127.0.0.1:${port}/video`, { headers: { Authorization: `Bearer ${token}` } });
+const connection = new WebSocket(`ws://127.0.0.1:${port}/video`, {
+  headers: { Authorization: `Bearer ${token}`, 'X-AI-World-Video-Timestamps': '1' },
+});
 const firstFrame = Promise.withResolvers();
 let began;
 let latest;
 let frames = 0;
 let dimensions;
+let previousPts;
+const captureIntervals = [], deliveryIntervals = [];
+
+function cadence(intervals) {
+  const sorted = intervals.slice().sort((a, b) => a - b);
+  const at = p => Number(sorted[Math.ceil(sorted.length * p) - 1]?.toFixed(2));
+  return { p50: at(.5), p95: at(.95), p99: at(.99), max: at(1) };
+}
 
 try {
   connection.on('message', (data, binary) => {
     if (!binary) { dimensions = JSON.parse(data.toString()); return; }
     const now = performance.now();
+    if (dimensions.timestamps) {
+      const pts = Number(data.readBigUInt64BE(0)) / 1000;
+      if (previousPts !== undefined) captureIntervals.push(pts - previousPts);
+      previousPts = pts;
+    }
+    if (latest !== undefined) deliveryIntervals.push(now - latest);
     began ??= now;
     latest = now;
     frames++;
-    stream.write(data);
+    stream.write(dimensions.timestamps ? data.subarray(8) : data);
     firstFrame.resolve();
   });
   const closed = once(connection, 'close');
@@ -57,7 +73,10 @@ try {
   const count = Number(checked.streams[0]?.nb_read_frames);
   if (count !== frames) throw new Error(`Only ${count} of ${frames} video frames decoded`);
   const span = (latest - began) / 1000;
-  const result = { ...dimensions, frames, seconds: span, fps: (frames - 1) / span, png };
+  const result = {
+    ...dimensions, targetFps: dimensions.fps, frames, seconds: span, fps: (frames - 1) / span,
+    captureIntervalMs: cadence(captureIntervals), deliveryIntervalMs: cadence(deliveryIntervals), png,
+  };
   execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-threads', '1', '-i', video,
     '-vf', `select=eq(n\\,${Math.floor(count * .75)})`, '-frames:v', '1', png]);
   await writeFile(join(folder, 'stats.json'), JSON.stringify(result, null, 2));

@@ -14,6 +14,7 @@ import android.view.ViewGroup
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 import java.nio.ByteBuffer
+import kotlin.math.ceil
 
 /** Presents Annex B H.264 access units directly to an Android decoder surface. */
 internal class VideoBridge(messenger: BinaryMessenger, private val activity: Activity) {
@@ -25,8 +26,18 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
     private var surface: Surface? = null
     private var decoder: MediaCodec? = null
     private var dimensions = 0 to 0
+    private var frameRate = 0
+    private var timestampBytes = 0
+    private var clockOffsetNs = 0L
+    private var previousPtsUs = -1L
+    private var previousArrivalNs = 0L
+    private var previousRenderNs = 0L
     private var started = 0L
     private var rendered = 0
+    private var lateFrames = 0
+    private val sourceGaps = ArrayList<Long>()
+    private val arrivalGaps = ArrayList<Long>()
+    private val renderGaps = ArrayList<Long>()
 
     init {
         channel.setMethodCallHandler { call, result ->
@@ -35,7 +46,10 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
                 val height = call.argument<Int>("height") ?: 0
                 if (width !in 1..1920 || height !in 1..1080 || view != null) {
                     result.error("video", "Invalid video surface", null)
-                } else open(width, height, result)
+                } else {
+                    val fps = call.argument<Int>("fps") ?: 0
+                    open(width, height, fps.coerceIn(0, 60), call.argument<Boolean>("timestamps") == true, result)
+                }
                 return@setMethodCallHandler
             }
             val bytes = call.argument<ByteArray>("bytes")
@@ -56,7 +70,7 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         }
     }
 
-    private fun open(width: Int, height: Int, result: MethodChannel.Result) {
+    private fun open(width: Int, height: Int, fps: Int, timed: Boolean, result: MethodChannel.Result) {
         val screen = SurfaceView(activity)
         view = screen
         screen.setZOrderOnTop(true)
@@ -70,6 +84,8 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
                 handler.post {
                     surface = target
                     dimensions = width to height
+                    frameRate = fps
+                    timestampBytes = if (timed) Long.SIZE_BYTES else 0
                     if (first) main.post { result.success(null) }
                 }
             }
@@ -95,10 +111,14 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         decoder = codec
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1024 * 1024)
+        if (frameRate > 0) {
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
+            format.setInteger(MediaFormat.KEY_OPERATING_RATE, frameRate)
+        }
         format.setInteger("low-latency", 1)
         format.setInteger("vdec-lowlatency", 1)
         val starts = ArrayList<Pair<Int, Int>>()
-        var at = 0
+        var at = timestampBytes
         while (at + 3 < bytes.size) {
             val prefix = when {
                 bytes[at] != 0.toByte() || bytes[at + 1] != 0.toByte() -> 0
@@ -119,15 +139,20 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
             }
         }
         codec.configure(format, checkNotNull(surface), null, 0)
-        codec.setOnFrameRenderedListener({ _, _, _ ->
-            val now = System.nanoTime()
+        codec.setOnFrameRenderedListener({ _, _, now ->
+            if (decoder !== codec) return@setOnFrameRenderedListener
             if (started == 0L) started = now
+            if (previousRenderNs != 0L && now > previousRenderNs) renderGaps.add(now - previousRenderNs)
+            previousRenderNs = now
             rendered++
             val ms = (now - started) / 1_000_000L
             if (ms >= 5000) {
                 Log.i("AIWorldVideo", "VIDEO_RATE frames=$rendered interval=${ms}ms decoder=${codec.name}")
+                Log.i("AIWorldVideo", "VIDEO_CADENCE ms p50/p95/p99/max " +
+                    "source=${gaps(sourceGaps)} arrival=${gaps(arrivalGaps)} render=${gaps(renderGaps)} late=$lateFrames")
                 started = now
                 rendered = 0
+                lateFrames = 0
             }
         }, handler)
         codec.start()
@@ -135,7 +160,17 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
     }
 
     private fun enqueue(bytes: ByteArray) {
-        check(bytes.isNotEmpty() && bytes.size <= 1024 * 1024)
+        val size = bytes.size - timestampBytes
+        check(size in 1..1024 * 1024)
+        val now = System.nanoTime()
+        val ptsUs = if (timestampBytes > 0) ByteBuffer.wrap(bytes).long else now / 1000L
+        check(ptsUs > previousPtsUs && ptsUs <= Long.MAX_VALUE / 1000L) { "Invalid video timestamp" }
+        if (previousArrivalNs != 0L) {
+            if (timestampBytes > 0) sourceGaps.add((ptsUs - previousPtsUs) * 1000L)
+            arrivalGaps.add(now - previousArrivalNs)
+        }
+        previousArrivalNs = now
+        previousPtsUs = ptsUs
         val codec = decoder ?: configure(bytes)
         val until = System.nanoTime() + 500_000_000L
         var index: Int
@@ -146,8 +181,8 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         check(index >= 0) { "The decoder fell behind" }
         val input = checkNotNull(codec.getInputBuffer(index))
         input.clear()
-        input.put(bytes)
-        codec.queueInputBuffer(index, 0, bytes.size, System.nanoTime() / 1000L, 0)
+        input.put(bytes, timestampBytes, size)
+        codec.queueInputBuffer(index, 0, size, ptsUs, 0)
         drain(codec)
         handler.postDelayed({ if (decoder === codec) runCatching { drain(codec) } }, 6)
     }
@@ -158,8 +193,31 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
             val output = codec.dequeueOutputBuffer(info, 0)
             if (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
             if (output < 0) return
-            codec.releaseOutputBuffer(output, info.presentationTimeUs > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0)
+            if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                codec.releaseOutputBuffer(output, false)
+            } else if (timestampBytes == 0) {
+                codec.releaseOutputBuffer(output, true)
+            } else {
+                val now = System.nanoTime()
+                val ptsNs = info.presentationTimeUs * 1000L
+                val target = ptsNs + clockOffsetNs
+                // Rebase after a long stall instead of replaying the backlog in a burst.
+                if (clockOffsetNs == 0L || target < now - 80_000_000L || target > now + 90_000_000L) {
+                    clockOffsetNs = now + 42_000_000L - ptsNs
+                } else if (target < now) lateFrames++
+                codec.releaseOutputBuffer(output, maxOf(now, ptsNs + clockOffsetNs))
+            }
         }
+    }
+
+    private fun gaps(values: MutableList<Long>): String {
+        if (values.isEmpty()) return "-"
+        values.sort()
+        val summary = listOf(.5, .95, .99, 1.0).joinToString("/") {
+            (values[ceil(it * values.size).toInt() - 1] / 1_000_000L).toString()
+        }
+        values.clear()
+        return summary
     }
 
     private fun closeDecoder() {
@@ -167,8 +225,16 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         decoder = null
         if (codec != null) runCatching { codec.release() }
         surface = null
+        clockOffsetNs = 0L
+        previousPtsUs = -1L
+        previousArrivalNs = 0L
+        previousRenderNs = 0L
         started = 0L
         rendered = 0
+        lateFrames = 0
+        sourceGaps.clear()
+        arrivalGaps.clear()
+        renderGaps.clear()
     }
 
     fun dispose() {
