@@ -23,7 +23,7 @@ class MainActivity : FlutterActivity() {
         stateEngineBridge = StateEngineBridge(flutterEngine.dartExecutor.binaryMessenger, applicationContext)
         soundBridge = SoundBridge(flutterEngine.dartExecutor.binaryMessenger)
         photoShareBridge = PhotoShareBridge(this, flutterEngine.dartExecutor.binaryMessenger)
-        videoBridge = VideoBridge(flutterEngine.dartExecutor.binaryMessenger, flutterEngine.renderer)
+        videoBridge = VideoBridge(flutterEngine.dartExecutor.binaryMessenger, this)
     }
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =

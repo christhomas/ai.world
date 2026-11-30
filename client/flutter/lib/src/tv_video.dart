@@ -19,13 +19,13 @@ class TvVideo extends StatefulWidget {
 class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
   static const _video = MethodChannel('world.ai/video');
   WebSocket? _socket;
-  int? _texture;
+  bool _ready = false;
   String _status = 'Connecting to AI World…';
   bool _failed = false;
   Offset _drag = Offset.zero;
   Object? _lastMotion;
   late final _input = InputOwnerController(_sendInput);
-  late final _gamepad = GamepadControls(input: _input, playing: () => _texture != null,
+  late final _gamepad = GamepadControls(input: _input, playing: () => _ready,
     canGoBack: () => true, onTv: () {}, interact: () => _input.action('interact'),
     attack: () => _input.action('attack'), openBook: (page) => _input.action(page),
     back: () => unawaited(SystemNavigator.pop()));
@@ -66,9 +66,9 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
         if (data is String) {
           final message = jsonDecode(data) as Map;
           final size = {'width': message['width'] as int, 'height': message['height'] as int};
-          final texture = await _video.invokeMethod<int>('open', size);
+          await _video.invokeMethod<void>('open', size);
           if (!mounted) break;
-          setState(() => _texture = texture);
+          setState(() => _ready = true);
         } else if (data is List<int>) {
           await _video.invokeMethod<void>('frame', {'bytes': data is Uint8List ? data : Uint8List.fromList(data)});
         }
@@ -81,7 +81,7 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
       await _socket?.close();
       _socket = null;
       await _video.invokeMethod<void>('close');
-      if (mounted) setState(() => _texture = null);
+      if (mounted) setState(() => _ready = false);
     }
   }
 
@@ -100,13 +100,13 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
   }
 
   @override
-  Widget build(BuildContext context) => ColoredBox(color: Colors.black, child: _texture != null
-    ? GestureDetector(onPanStart: (_) => _drag = Offset.zero,
+  Widget build(BuildContext context) => ColoredBox(color: Colors.black, child: _ready
+    ? GestureDetector(behavior: HitTestBehavior.opaque, onPanStart: (_) => _drag = Offset.zero,
         onPanUpdate: (event) {
           _drag += event.delta;
           _input.hold(this, move: [(_drag.dx / 32).clamp(-1.0, 1.0), (-_drag.dy / 32).clamp(-1.0, 1.0)]);
         }, onPanEnd: (_) => _input.release(this), onPanCancel: () => _input.release(this),
-        child: SizedBox.expand(child: Texture(textureId: _texture!, filterQuality: FilterQuality.none)))
+        child: const SizedBox.expand())
     : Center(child: _failed ? TextButton(autofocus: true, onPressed: () {
         setState(() { _failed = false; _status = 'Connecting to AI World…'; });
         unawaited(_connect());

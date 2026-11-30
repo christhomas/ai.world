@@ -1,5 +1,6 @@
 package world.ai.ai_world_flutter
 
+import android.app.Activity
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Handler
@@ -7,18 +8,20 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.util.Log
 import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.ViewGroup
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
-import io.flutter.view.TextureRegistry
 import java.nio.ByteBuffer
 
 /** Presents Annex B H.264 access units directly to an Android decoder surface. */
-internal class VideoBridge(messenger: BinaryMessenger, private val textures: TextureRegistry) {
+internal class VideoBridge(messenger: BinaryMessenger, private val activity: Activity) {
     private val channel = MethodChannel(messenger, "world.ai/video")
     private val thread = HandlerThread("ai-world-video").apply { start() }
     private val handler = Handler(thread.looper)
     private val main = Handler(Looper.getMainLooper())
-    private var texture: TextureRegistry.SurfaceTextureEntry? = null
+    private var view: SurfaceView? = null
     private var surface: Surface? = null
     private var decoder: MediaCodec? = null
     private var dimensions = 0 to 0
@@ -27,37 +30,63 @@ internal class VideoBridge(messenger: BinaryMessenger, private val textures: Tex
 
     init {
         channel.setMethodCallHandler { call, result ->
-            val width = call.argument<Int>("width")
-            val height = call.argument<Int>("height")
+            if (call.method == "open") {
+                val width = call.argument<Int>("width") ?: 0
+                val height = call.argument<Int>("height") ?: 0
+                if (width !in 1..1920 || height !in 1..1080 || view != null) {
+                    result.error("video", "Invalid video surface", null)
+                } else open(width, height, result)
+                return@setMethodCallHandler
+            }
             val bytes = call.argument<ByteArray>("bytes")
-            val entry = if (call.method == "open") textures.createSurfaceTexture() else null
             handler.post {
                 try {
                     val response = when (call.method) {
-                        "open" -> open(requireNotNull(entry), requireNotNull(width), requireNotNull(height))
                         "frame" -> { enqueue(requireNotNull(bytes)); null }
-                        "close" -> { closeDecoder(); null }
+                        "close" -> { closeDecoder(); main.post(::removeView); null }
                         else -> throw IllegalArgumentException("Unknown video operation")
                     }
                     main.post { result.success(response) }
                 } catch (error: Exception) {
                     Log.w("AIWorldVideo", "Video ${call.method} failed", error)
                     closeDecoder()
-                    main.post { result.error("video", error.message, null) }
+                    main.post { removeView(); result.error("video", error.message, null) }
                 }
             }
         }
     }
 
-    private fun open(entry: TextureRegistry.SurfaceTextureEntry, width: Int, height: Int): Long {
-        closeDecoder()
-        texture = entry
-        require(width in 1..1920 && height in 1..1080)
-        entry.surfaceTexture().setDefaultBufferSize(width, height)
-        val target = Surface(entry.surfaceTexture())
-        surface = target
-        dimensions = width to height
-        return entry.id()
+    private fun open(width: Int, height: Int, result: MethodChannel.Result) {
+        val screen = SurfaceView(activity)
+        view = screen
+        screen.setZOrderOnTop(true)
+        screen.holder.setFixedSize(width, height)
+        screen.holder.addCallback(object : SurfaceHolder.Callback {
+            private var replied = false
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                val target = holder.surface
+                val first = !replied
+                replied = true
+                handler.post {
+                    surface = target
+                    dimensions = width to height
+                    if (first) main.post { result.success(null) }
+                }
+            }
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                val target = holder.surface
+                handler.post { if (surface === target) closeDecoder() }
+            }
+        })
+        val content = activity.findViewById<ViewGroup>(android.R.id.content)
+        content.addView(screen, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+    }
+
+    private fun removeView() {
+        val old = view ?: return
+        view = null
+        (old.parent as? ViewGroup)?.removeView(old)
     }
 
     private fun configure(bytes: ByteArray): MediaCodec {
@@ -66,6 +95,8 @@ internal class VideoBridge(messenger: BinaryMessenger, private val textures: Tex
         decoder = codec
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1024 * 1024)
+        format.setInteger("low-latency", 1)
+        format.setInteger("vdec-lowlatency", 1)
         val starts = ArrayList<Pair<Int, Int>>()
         var at = 0
         while (at + 3 < bytes.size) {
@@ -135,10 +166,7 @@ internal class VideoBridge(messenger: BinaryMessenger, private val textures: Tex
         val codec = decoder
         decoder = null
         if (codec != null) runCatching { codec.release() }
-        surface?.release()
         surface = null
-        texture?.let { entry -> main.post { entry.release() } }
-        texture = null
         started = 0L
         rendered = 0
     }
@@ -147,6 +175,7 @@ internal class VideoBridge(messenger: BinaryMessenger, private val textures: Tex
         channel.setMethodCallHandler(null)
         handler.post {
             closeDecoder()
+            main.post(::removeView)
             thread.quitSafely()
         }
     }
