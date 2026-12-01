@@ -66,7 +66,7 @@ if (!isMainThread) {
   let opened = false;
   parentPort.on('message', (text) => {
     if (!opened) {
-      const { session, options, instanceMatrixEncoding, geometryEncoding, sceneryEncoding } = JSON.parse(text);
+      const { session, options, instanceMatrixEncoding, geometryEncoding } = JSON.parse(text);
       if (typeof session !== 'string' || !session.length || session.length > 256 || !options || typeof options !== 'object') {
         throw new Error('Invalid game handshake');
       }
@@ -77,8 +77,7 @@ if (!isMainThread) {
       }
       if (instanceMatrixEncoding === 'f32le') sandbox.packInstances = packInstanceMatrices;
       if (geometryEncoding === 'packed') sandbox.packArray = packArray;
-      sandbox.mergeScenery = sceneryEncoding === 'merged';
-      run('globalThis.engine = AiWorldGameEngine.create(session, options, globalThis.worldLink, globalThis.packInstances, globalThis.packArray, globalThis.mergeScenery)');
+      run('globalThis.engine = AiWorldGameEngine.create(session, options, globalThis.worldLink, globalThis.packInstances, globalThis.packArray)');
       opened = true;
       parentPort.postMessage(JSON.stringify({ version: 1, sourceSha }));
       return;

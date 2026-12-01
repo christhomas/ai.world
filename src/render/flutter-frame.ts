@@ -9,8 +9,7 @@ export function disposeFlutterFrameGeometry(): void {
   for (const shape of cache.values()) shape.dispose();
   cache.clear();
 }
-/** A prop's shape, built once for every batch that draws those parts. */
-export function geometry(parts: NonNullable<FrameDescription['nodes'][number]['parts']>): THREE.BufferGeometry {
+function geometry(parts: NonNullable<FrameDescription['nodes'][number]['parts']>): THREE.BufferGeometry {
   const key = JSON.stringify(parts);
   let value = cache.get(key);
   if (!value) { value = build(parts); cache.set(key, value); }
@@ -19,14 +18,6 @@ export function geometry(parts: NonNullable<FrameDescription['nodes'][number]['p
 
 /** What WebGL does to the one prop material every prop batch is drawn with unless it says otherwise. */
 const PROP_MATERIAL_EFFECTS = ['cutaway', 'season'];
-
-/** The material a prop batch's body is drawn with on Flutter, as the WebGL prop material draws it. */
-export function propBodyMaterial(effects: readonly string[] | undefined): NonNullable<FrameDescription['nodes'][number]['material']> {
-  return {
-    intent: 'lit', colour: 0xffffff, emissive: 0, vertexColours: true, transparent: false, opacity: 1,
-    depthWrite: true, side: 'front', effects: [...(effects ?? PROP_MATERIAL_EFFECTS)],
-  };
-}
 
 export function expandForFlutter(frame: FrameDescription): FrameDescription {
   const nodes: FrameDescription['nodes'] = [];
@@ -55,11 +46,11 @@ export function expandForFlutter(frame: FrameDescription): FrameDescription {
         id: node.id, part: partIndex, parent, kind: 'instances', world: node.world, visible: node.visible,
         castShadow: partIndex === 0 && node.castShadow,
         receiveShadow: partIndex === 0 && node.receiveShadow,
-        // the body takes whatever its WebGL material takes (the prop material's, unless it says); the glow nothing
-        material: partIndex === 0 ? propBodyMaterial(node.effects) : {
-          intent: 'unlit', colour: node.glowColour ?? 0xffffff,
+        material: {
+          intent: partIndex === 0 ? 'lit' : 'unlit', colour: partIndex === 0 ? 0xffffff : node.glowColour ?? 0xffffff,
           emissive: 0, vertexColours: true, transparent: false, opacity: 1,
-          depthWrite: true, side: 'front', effects: [],
+          // the body takes whatever its WebGL material takes (the prop material's, unless it says); the glow nothing
+          depthWrite: true, side: 'front', effects: partIndex === 0 ? [...(node.effects ?? PROP_MATERIAL_EFFECTS)] : [],
         },
         attributes: {
           position: { size: 3, values: positions.array as Float32Array },
