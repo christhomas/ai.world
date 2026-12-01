@@ -112,7 +112,9 @@ if (!isMainThread) {
   let active = false;
   const server = new WebSocketServer({ host: '127.0.0.1', port: Number(process.env.TV_GAME_PORT ?? '8792'),
     path: '/game', maxPayload: 16 * 1024 * 1024,
-    perMessageDeflate: { zlibDeflateOptions: { level: 1 }, threshold: 1024 },
+    // Compressing replies costs the TV, whose one busy thread inflates every one; the link carries a
+    // scene uncompressed easily. TV_GAME_DEFLATE=on compresses them again, to compare the two.
+    perMessageDeflate: process.env.TV_GAME_DEFLATE === 'on' ? { zlibDeflateOptions: { level: 1 }, threshold: 1024 } : false,
     verifyClient: ({ req }) => {
       const candidate = Buffer.from(req.headers.authorization ?? '');
       return !active && candidate.length === authorization.length && timingSafeEqual(candidate, authorization);
