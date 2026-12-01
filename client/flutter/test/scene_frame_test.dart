@@ -205,6 +205,49 @@ void main() {
     await renderer.dispose();
   });
 
+  test('hosted GLES2 places seasoned instances natively unless frost needs their colours baked', () async {
+    const channel = MethodChannel('world.ai/seasoned-instances');
+    final calls = <Map>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'create') return 74;
+      if (call.method == 'applyScene') calls.add(call.arguments as Map);
+      return null;
+    });
+    final renderer = await NativeWorldRenderer.create(width: 1280, height: 720, channel: channel);
+    const identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    List<double> at(double x) => [...identity]..[12] = x;
+    Future<Map> draw(double frost) async {
+      final pipeline = FlutterFramePipeline(renderer, retainTransforms: true);
+      await pipeline.draw(SceneFrame.fromJson({
+        'version': 1, 'removed': <String>[], 'released': <String>[],
+        'full': true, 'generation': 1, 'order': ['1'], 'changes': <Object>[],
+        'frame': {
+          'camera': {'orthographic': true, 'projection': identity, 'world': identity},
+          'season': {'multiply': [0.5, 1, 1], 'frost': frost, 'snow': 0xffffff},
+          'nodes': [{
+            'id': 1, 'parent': null, 'kind': 'instances', 'visible': true, 'world': identity, 'geometryId': 'g1',
+            'material': {'intent': 'lit', 'effects': ['season']}, 'instanceMatrices': <double>[...at(1), ...at(2)],
+            'instanceColours': <double>[0.5, 0.5, 0.5, 1, 1, 1],
+          }],
+        },
+        'geometries': {'g1': {'attributes': {
+          'position': {'size': 3, 'values': <double>[0, 0, 0, 1, 0, 0, 0, 1, 0]},
+        }, 'indices': [0, 1, 2]}},
+      }, geometryCache: SceneGeometryCache()));
+      return calls.last;
+    }
+    final summer = await draw(0);
+    final mesh = (summer['meshes'] as List).single as Map;
+    expect((mesh['vertices'] as Float32List).length, 3 * RenderMesh.floatsPerVertex);
+    expect((mesh['vertices'] as Float32List)[6], closeTo(0.5, 1e-6));
+    expect(((summer['transforms'] as Map)['scene:1'] as Map)['tints'], [0.5, 0.5, 0.5, 1, 1, 1]);
+    final winter = await draw(0.5);
+    expect(((winter['meshes'] as List).single as Map)['vertices'] as Float32List, hasLength(6 * RenderMesh.floatsPerVertex));
+    expect(winter['transforms'], isNull);
+    await renderer.dispose();
+  });
+
   test('a hosted delta looks again only at the nodes it changed', () async {
     const channel = MethodChannel('world.ai/scene-delta');
     final calls = <Map>[];

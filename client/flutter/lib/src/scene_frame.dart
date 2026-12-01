@@ -216,9 +216,12 @@ final class FlutterFramePipeline {
       // A retained mesh is uploaded once where it was authored and moved by its matrix. An instanced
       // node keeps one copy of its geometry, drawn once per instance with that instance's matrix and
       // colour, so its creatures and figures moving no longer bake and send it again every scene.
-      // Seasoned colours are applied after the instance's, so those nodes are still baked.
+      // A season multiplies the baked colour and blends it toward snow by its frost. Without frost,
+      // or with no colour per instance, tinting each instance afterwards gives the same colour, so
+      // only frosted nodes with coloured instances are still baked.
       final instanced = kind == 'instances';
-      final retained = retainTransforms && frame.generation != null && (kind == 'mesh' || (instanced && season == null)) &&
+      final tintable = season == null || season.frost == 0 || _plainInstances(node['instanceColours']);
+      final retained = retainTransforms && frame.generation != null && (kind == 'mesh' || (instanced && tintable)) &&
           node['geometryId'] != null && (node['material'] as Map)['intent'] != 'water';
       final meshState = <String, Object?>{
         'geometryId': node['geometryId'],
@@ -330,6 +333,9 @@ final class FlutterFramePipeline {
       ..clear()
       ..addAll(next);
   }
+
+  /// Whether an instanced node's instances are all left their own colour (none given, or white).
+  static bool _plainInstances(Object? colours) => colours == null || _numbers(colours).every((c) => c == 1);
 
   /// Where one retained mesh stands: its matrix, the matrix for its normals, and whether it mirrors.
   static Map<String, Object> _placement(List<double> model) => {
