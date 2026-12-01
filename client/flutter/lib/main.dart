@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'ai_world_flutter.dart';
 import 'src/app_shell.dart';
 import 'src/shell/ledger_fonts.dart';
+import 'src/tv_renderer_switch.dart';
 import 'src/tv_video.dart';
 
 Future<void> main() async {
@@ -30,6 +31,7 @@ class AiWorldClient extends StatelessWidget {
   static const tvGameHost = String.fromEnvironment('TV_GAME_HOST');
   static const tvGameToken = String.fromEnvironment('TV_GAME_TOKEN');
   static const tvVideoHost = String.fromEnvironment('TV_VIDEO_HOST');
+  static const tvRenderer = String.fromEnvironment('TV_RENDERER', defaultValue: 'video');
 
   /// The player's own text size, as far as a phone held sideways has room for it (#578): smaller
   /// as asked, and larger by up to a third, which is what the HUD and the books are laid out to take.
@@ -37,13 +39,20 @@ class AiWorldClient extends StatelessWidget {
   static Widget readable(BuildContext context, Widget? child) =>
     MediaQuery.withClampedTextScaling(maxScaleFactor: maxTextScale, child: child ?? const SizedBox.shrink());
 
+  static Widget _native(BuildContext context) =>
+    AppShell(tvGameHost: tvGameHost, tvGameToken: tvGameToken == '' ? null : tvGameToken);
+  static Widget _video(BuildContext context) => const TvVideo(address: tvVideoHost, token: tvGameToken);
+
   @override
-  Widget build(BuildContext context) => const MaterialApp(
+  Widget build(BuildContext context) => MaterialApp(
     debugShowCheckedModeBanner: false,
     builder: readable,
-    home: Scaffold(body: tvVideoHost != '' ? TvVideo(address: tvVideoHost, token: tvGameToken)
-      : sceneFeed == '' ? AppShell(tvGameHost: tvGameHost,
-        tvGameToken: tvGameToken == '' ? null : tvGameToken) : _WorldFeed()),
+    // A build that knows both hosts carries both TV renderers; both thumbsticks flip between them.
+    home: Scaffold(body: sceneFeed != '' ? const _WorldFeed()
+      : tvVideoHost == '' ? _native(context)
+      : tvGameHost == '' ? _video(context)
+      : TvRendererSwitch(native: _native, video: _video,
+          initial: tvRenderer == 'native' ? TvRenderer.native : TvRenderer.video)),
   );
 }
 

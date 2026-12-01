@@ -42,6 +42,12 @@ browser session for each connection. Audio and the app's saved games are outside
 Run `node tools/mobile/measure-tv-video.mjs` against the service with the same token to drive the
 game offscreen and check the decoded frame rate against 30 FPS.
 
+A build configured with both `TV_GAME_HOST` and `TV_VIDEO_HOST` carries both renderers: the TV
+drawing the world itself, and the Ryzen's video of it. Click both thumbsticks together to flip
+between them; the app keeps the last choice. `TV_RENDERER=native` or `video` (the default) picks
+the first one shown on a fresh install. Each side starts its own session, so flipping leaves the
+current game (the TV renderer saves it as it closes) rather than carrying it across.
+
 Pair a Bluetooth controller in Android TV's accessory settings. A phone joystick app can use
 the same controls if it pairs as a standard Bluetooth HID gamepad and sends Android gamepad
 buttons and joystick axes.
