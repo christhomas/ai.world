@@ -109,6 +109,78 @@ function setInput(socket, update, inputId) {
   }).catch(() => socket.close(1011));
 }
 
+// Runs in a page worker so the game's own frame work cannot delay reading, encoding or sending frames.
+// It receives the captured tab's frame stream and the stream settings.
+async function streamFrames({ data: { readable, options } }) {
+  const { endpoint, fps, bitrate, level, frameWindow, stats, width, height } = options;
+  const reader = readable.getReader();
+  const socket = new WebSocket(endpoint);
+  try {
+    await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = () => reject(Error('Video socket failed')); });
+  } catch (error) {
+    reader.cancel();
+    postMessage({ error: error.message });
+    return;
+  }
+  const config = { codec: 'avc1.4200' + level, width, height, framerate: fps, bitrate,
+    avc: { format: 'annexb' }, latencyMode: 'realtime' };
+  const hardware = { ...config, hardwareAcceleration: 'prefer-hardware' };
+  const { supported } = await VideoEncoder.isConfigSupported(hardware);
+  let sent = 0, acknowledged = 0;
+  const skipped = { encoder: 0, socket: 0, window: 0 };
+  socket.onmessage = ({ data }) => { acknowledged = Number(data); };
+  // Optional per-frame timings: when the tab handed the frame over, when encoding started and ended.
+  const pending = new Map(), timings = [];
+  const encoder = new VideoEncoder({
+    output(chunk) {
+      if (socket.readyState !== WebSocket.OPEN) return;
+      const bytes = new Uint8Array(8 + chunk.byteLength);
+      new DataView(bytes.buffer).setBigUint64(0, BigInt(chunk.timestamp));
+      chunk.copyTo(bytes.subarray(8));
+      socket.send(bytes);
+      sent++;
+      if (!stats) return;
+      const begun = pending.get(chunk.timestamp);
+      pending.delete(chunk.timestamp);
+      if (begun) {
+        const now = performance.now();
+        timings.push([chunk.timestamp, +(begun.encode - begun.read).toFixed(2), +(now - begun.encode).toFixed(2),
+          begun.capture === undefined ? null : +(now - begun.capture).toFixed(2), chunk.byteLength, chunk.type === 'key' ? 1 : 0,
+          +begun.read.toFixed(2), +now.toFixed(2)]);
+      }
+      if (timings.length >= 30) socket.send(JSON.stringify({ frames: timings.splice(0), skipped }));
+    },
+    error(error) { console.error(error.message); socket.close(); },
+  });
+  encoder.configure(supported ? hardware : config);
+  postMessage({ started: true, hardware: supported });
+  let lastKey = -Infinity;
+  try {
+    while (socket.readyState === WebSocket.OPEN) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const read = performance.now();
+      const queued = encoder.encodeQueueSize;
+      const skip = queued >= 3 ? 'encoder' : socket.bufferedAmount >= 524288 ? 'socket'
+        : frameWindow && sent - acknowledged + queued >= frameWindow ? 'window' : undefined;
+      if (!skip) {
+        const keyFrame = value.timestamp - lastKey >= 1_000_000;
+        if (keyFrame) lastKey = value.timestamp;
+        if (stats) pending.set(value.timestamp, { read, encode: performance.now(), capture: value.metadata?.().captureTime });
+        encoder.encode(value, { keyFrame });
+      } else skipped[skip]++;
+      value.close();
+    }
+  } catch {
+    // The capture ended or the socket closed; either way this session is over.
+  } finally {
+    reader.cancel().catch(() => {});
+    if (encoder.state !== 'closed') encoder.close();
+    socket.close();
+    postMessage({ error: 'Video capture stopped' });
+  }
+}
+
 async function startCapture() {
   browser = await chromium.launch({
     headless: true,
@@ -148,7 +220,8 @@ async function startCapture() {
   const endpoint = `ws://127.0.0.1:${port}${producerPath}`;
   const reply = await cdp.send('Runtime.evaluate', {
     awaitPromise: true, userGesture: true, returnByValue: true,
-    expression: `(async ({endpoint, fps, bitrate, level, frameWindow, stats}) => {
+    expression: `(async (options) => {
+      const {fps} = options;
       const capture = await navigator.mediaDevices.getDisplayMedia({preferCurrentTab:true, audio:false,
         video:{displaySurface:'browser',width:innerWidth,height:innerHeight,frameRate:{ideal:fps,max:fps}}});
       const track = capture.getVideoTracks()[0];
@@ -156,63 +229,21 @@ async function startCapture() {
         track.stop();
         throw Error('Only the game tab can be captured');
       }
-      const socket = new WebSocket(endpoint);
-      await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
-      const reader = new MediaStreamTrackProcessor({track}).readable.getReader();
-      const config = {codec:'avc1.4200' + level,width:innerWidth,height:innerHeight,framerate:fps,bitrate,
-        avc:{format:'annexb'},latencyMode:'realtime'};
-      const hardware = {...config, hardwareAcceleration:'prefer-hardware'};
-      const {supported} = await VideoEncoder.isConfigSupported(hardware);
-      let sent = 0, acknowledged = 0;
-      const skipped = {encoder: 0, socket: 0, window: 0};
-      socket.onmessage = ({data}) => { acknowledged = Number(data); };
-      // Optional per-frame timings: when the tab handed the frame over, when encoding started and ended.
-      const pending = new Map(), timings = [];
-      const encoder = new VideoEncoder({output(chunk){
-        if (socket.readyState !== WebSocket.OPEN) return;
-        const bytes = new Uint8Array(8 + chunk.byteLength);
-        new DataView(bytes.buffer).setBigUint64(0, BigInt(chunk.timestamp));
-        chunk.copyTo(bytes.subarray(8));
-        socket.send(bytes);
-        sent++;
-        if (stats) {
-          const begun = pending.get(chunk.timestamp);
-          pending.delete(chunk.timestamp);
-          if (begun) {
-            const now = performance.now();
-            timings.push([chunk.timestamp, +(begun.encode - begun.read).toFixed(2), +(now - begun.encode).toFixed(2),
-              begun.capture === undefined ? null : +(now - begun.capture).toFixed(2), chunk.byteLength, chunk.type === 'key' ? 1 : 0,
-              +begun.read.toFixed(2), +now.toFixed(2)]);
-          }
-          if (timings.length >= 30) socket.send(JSON.stringify({frames: timings.splice(0), skipped}));
-        }
-      }, error(error){console.error(error.message);socket.close();}});
-      encoder.configure(supported ? hardware : config);
-      let lastKey = -Infinity;
-      (async () => {
-        try {
-          while (socket.readyState === WebSocket.OPEN) {
-            const {value,done} = await reader.read();
-            if (done) break;
-            const read = performance.now();
-            const queued = encoder.encodeQueueSize;
-            const skip = queued >= 3 ? 'encoder' : socket.bufferedAmount >= 524288 ? 'socket'
-              : frameWindow && sent - acknowledged + queued >= frameWindow ? 'window' : undefined;
-            if (!skip) {
-              const keyFrame = value.timestamp - lastKey >= 1_000_000;
-              if (keyFrame) lastKey = value.timestamp;
-              if (stats) pending.set(value.timestamp, {read, encode: performance.now(), capture: value.metadata?.().captureTime});
-              encoder.encode(value,{keyFrame});
-            } else skipped[skip]++;
-            value.close();
-          }
-        } finally {
-          track.stop();
-          if (encoder.state !== 'closed') encoder.close();
-          socket.close();
-        }
-      })().catch(() => socket.close());
-      return {hardware: supported, capture: track.getSettings()};
+      const readable = new MediaStreamTrackProcessor({track}).readable;
+      const source = URL.createObjectURL(new Blob(['onmessage = ' + ${JSON.stringify(streamFrames.toString())}],
+        {type: 'text/javascript'}));
+      const worker = new Worker(source);
+      URL.revokeObjectURL(source);
+      const started = new Promise((resolve, reject) => {
+        worker.onmessage = ({data}) => {
+          if (data.started) resolve(data);
+          else { track.stop(); worker.terminate(); reject(Error(data.error ?? 'Video capture stopped')); }
+        };
+        worker.onerror = (event) => { track.stop(); reject(Error(event.message)); };
+      });
+      worker.postMessage({readable, options: {...options, width: innerWidth, height: innerHeight}}, [readable]);
+      const {hardware} = await started;
+      return {hardware, capture: track.getSettings()};
     })(${JSON.stringify({ endpoint, fps, bitrate, level, frameWindow, stats })})`,
   });
   if (reply.exceptionDetails || !reply.result.value) {
