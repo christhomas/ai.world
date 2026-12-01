@@ -182,7 +182,22 @@ async function streamFrames({ data: { readable, options } }) {
   }
 }
 
-async function startCapture() {
+// One game page lives as long as the service, so a viewer that leaves and comes back (the TV
+// flipping renderers, or reconnecting) resumes the same game in a moment instead of waiting for a
+// new browser and world. Nobody watching freezes the page, which stops its drawing.
+let game;
+let cdp;
+function openGame() {
+  game ??= launchGame().catch((error) => { game = undefined; throw error; });
+  return game;
+}
+
+async function pauseGame(paused) {
+  await cdp?.send('Page.setWebLifecycleState', { state: paused ? 'frozen' : 'active' })
+    .catch((error) => console.error(`Could not ${paused ? 'pause' : 'resume'} the offscreen game: ${error.message}`));
+}
+
+async function launchGame() {
   browser = await chromium.launch({
     headless: true,
     ignoreDefaultArgs: ['--disable-dev-shm-usage'],
@@ -199,6 +214,7 @@ async function startCapture() {
       '--allow-http-screen-capture', '--enable-usermedia-screen-capturing',
       '--auto-select-tab-capture-source-by-title=AI World'],
   });
+  browser.on('disconnected', () => { game = undefined; page = undefined; cdp = undefined; });
   page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
   // Keep shadows at a smaller map size so moving the camera has room to meet the stream cadence.
   await page.addInitScript((level) => localStorage.setItem('ai.world/quality', level), quality);
@@ -218,8 +234,13 @@ async function startCapture() {
   // Grade only the game's canvas: filtering the whole page adds a full-frame compositing pass that
   // cost about a fifth of the 1080p frame rate on the Ryzen.
   await page.addStyleTag({ content: '#gameContainer canvas { filter: saturate(1.18) contrast(1.06); }' });
+  cdp = await page.context().newCDPSession(page);
   console.log('The offscreen game is drawing');
-  const cdp = await page.context().newCDPSession(page);
+}
+
+async function startCapture() {
+  await openGame();
+  await pauseGame(false);
   const endpoint = `ws://127.0.0.1:${port}${producerPath}`;
   const reply = await cdp.send('Runtime.evaluate', {
     awaitPromise: true, userGesture: true, returnByValue: true,
@@ -300,10 +321,10 @@ listener.on('connection', (socket, request) => {
       inputQueue = inputQueue.then(async () => {
         if (page) for (const key of held) await page.keyboard.up(key);
         held.clear();
+        if (viewer === null) await pauseGame(true);
       }).catch(() => {});
       viewer = null;
       producer?.close();
-      void browser?.close();
     });
     void startCapture().catch((error) => {
       console.error(`TV video startup failed: ${error.message}`);
@@ -314,6 +335,9 @@ listener.on('connection', (socket, request) => {
 });
 await once(listener, 'listening');
 console.log('TV H.264 host is listening on loopback');
+// Load the world now, so the first viewer does not wait for it.
+void openGame().then(() => viewer === null && pauseGame(true))
+  .catch((error) => console.error(`The offscreen game could not start yet: ${error.message}`));
 
 async function close() {
   for (const socket of listener.clients) socket.terminate();
