@@ -7,7 +7,21 @@ type NodeChange = Pick<Node, 'id' | 'part'> & Partial<Pick<Node, 'world' | 'visi
   & { instanceMatrices?: Node['instanceMatrices'] | string };
 export type PackInstanceMatrices = (matrices: Float32Array) => string;
 const keyOf = (node: Pick<Node, 'id' | 'part'>) => node.part === undefined ? `${node.id}` : `${node.id}.${node.part}`;
-const same = (value: unknown): string => JSON.stringify(value, plainArrays);
+/**
+ * A string that is equal for equal values, to tell what changed since the last packet. It is only
+ * ever compared with another made here, never sent. A replacer would cost a call for every key of
+ * every node each step, so typed arrays, which a node carries only at its top level, are joined
+ * here; one nested deeper still compares exactly, as JSON's object of its indices.
+ */
+const same = (value: unknown): string => {
+  if (ArrayBuffer.isView(value)) return `#${(value as Float32Array).join(',')}`;
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return `${JSON.stringify(value)}`;
+  let key = '{';
+  for (const [name, field] of Object.entries(value)) {
+    key += `${JSON.stringify(name)}:${ArrayBuffer.isView(field) ? `#${(field as Float32Array).join(',')}` : JSON.stringify(field)},`;
+  }
+  return `${key}}`;
+};
 
 /** Versioned local scene channel. A full packet replaces the admitted scene; a delta edits it. */
 export interface ScenePacket {
