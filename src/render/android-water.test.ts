@@ -70,7 +70,7 @@ describe('Android executes the production web water formulas', () => {
 
   it('uploads the complete coast area and keeps current range/defaults explicit', () => {
     expect(android).toContain('uniform vec4 uCoastArea');
-    expect(android).toContain('GLES30.glUniform4fv(GLES30.glGetUniformLocation(program, "uCoastArea"), 1, coastArea, 0)');
+    expect(android).toContain('GLES30.glUniform4fv(uniformAt(program, "uCoastArea"), 1, coastArea, 0)');
     expect(android).toContain('(coast["range"] as? Number)?.toFloat() ?: 64f');
     expect(android).toContain('floatArrayOf(0f, 0f, 0f, 64f)');
     const coast = readFileSync('src/render/coastfield.ts', 'utf8');
