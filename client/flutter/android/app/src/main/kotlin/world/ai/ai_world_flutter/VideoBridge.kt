@@ -61,7 +61,8 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
             handler.post {
                 try {
                     val response = when (call.method) {
-                        "frame" -> { enqueue(requireNotNull(bytes)); null }
+                        // True while the decoder waits for a key frame, so the app can ask for one.
+                        "frame" -> enqueue(requireNotNull(bytes))
                         "close" -> { closeDecoder(); main.post(::removeView); null }
                         else -> throw IllegalArgumentException("Unknown video operation")
                     }
@@ -172,7 +173,7 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         return codec
     }
 
-    private fun enqueue(bytes: ByteArray) {
+    private fun enqueue(bytes: ByteArray): Boolean {
         val size = bytes.size - timestampBytes
         check(size in 1..1024 * 1024)
         val now = System.nanoTime()
@@ -184,7 +185,7 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         }
         previousArrivalNs = now
         previousPtsUs = ptsUs
-        val codec = decoder ?: configure(bytes) ?: return
+        val codec = decoder ?: configure(bytes) ?: return true
         val until = System.nanoTime() + 500_000_000L
         var index: Int
         do {
@@ -194,7 +195,7 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         if (index < 0) {
             Log.w("AIWorldVideo", "Decoder stalled, waiting for the next keyframe")
             resetDecoder()
-            return
+            return true
         }
         val input = checkNotNull(codec.getInputBuffer(index))
         input.clear()
@@ -205,6 +206,7 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         codec.queueInputBuffer(index, 0, size, ptsUs, 0)
         drain(codec)
         handler.postDelayed({ if (decoder === codec) runCatching { drain(codec) } }, 6)
+        return false
     }
 
     private fun drain(codec: MediaCodec) {

@@ -24,6 +24,7 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
   bool _flowControl = false;
   int _inputId = 0;
   final _inputClock = Stopwatch()..start();
+  final _keyClock = Stopwatch()..start();
   final _pendingInput = <int, int>{};
   String _status = 'Connecting to AI World…';
   bool _failed = false;
@@ -76,27 +77,7 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
       _lastMotion = null;
       _socket = socket;
       var frames = 0;
-      // Listen without pausing, so receive times show the transport's cadence and not the
-      // platform-channel hop's.
-      final received = Stopwatch()..start();
-      final gaps = <int>[];
-      var previous = 0;
-      final incoming = StreamController<Object?>();
-      socket.listen((data) {
-        if (data is List<int>) {
-          final now = received.elapsedMicroseconds;
-          if (previous != 0) gaps.add(now - previous);
-          previous = now;
-          if (gaps.length == 300) {
-            gaps.sort();
-            debugPrint('TV_VIDEO_RECEIVE ms p50/p95/p99/max '
-              '${[.5, .95, .99, 1.0].map((q) => (gaps[(q * gaps.length).ceil() - 1] / 1000).round()).join('/')}');
-            gaps.clear();
-          }
-        }
-        incoming.add(data);
-      }, onError: incoming.addError, onDone: incoming.close, cancelOnError: true);
-      await for (final data in incoming.stream) {
+      await for (final data in socket) {
         if (!mounted) break;
         if (data is String) {
           final message = jsonDecode(data) as Map;
@@ -117,7 +98,12 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
           if (!mounted) break;
           setState(() => _ready = true);
         } else if (data is List<int>) {
-          await _video.invokeMethod<void>('frame', {'bytes': data is Uint8List ? data : Uint8List.fromList(data)});
+          final waiting = await _video.invokeMethod<bool>('frame', {'bytes': data is Uint8List ? data : Uint8List.fromList(data)});
+          // A decoder that lost its place asks for a key frame instead of waiting for the next one.
+          if (waiting == true && _flowControl && _keyClock.elapsedMilliseconds >= 500) {
+            _keyClock.reset();
+            socket.add(jsonEncode({'keyFrame': true}));
+          }
           if (_flowControl && ++frames % 2 == 0) socket.add(jsonEncode({'videoAck': frames}));
         }
       }
