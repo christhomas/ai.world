@@ -12,6 +12,9 @@ final class SceneGeometryCache {
   Map<String, Map<String, dynamic>> _geometries = {};
   Map<String, Map<String, dynamic>> _nodes = {};
   List<String> _order = [];
+  /// The last packet's resolved nodes in draw order, and each key's place among them.
+  List<Map<String, dynamic>> _resolved = [];
+  Map<String, int> _places = {};
   int? _generation;
   bool _needsResync = true;
 
@@ -58,6 +61,7 @@ final class SceneGeometryCache {
       var order = <String>[];
       List<Map<String, dynamic>> nodes;
       Set<String>? delta;
+      var places = _places;
       if (versioned) {
         records = full ? {} : Map.of(_nodes);
         final touched = <String>{};
@@ -94,12 +98,10 @@ final class SceneGeometryCache {
         if (order.length != records.length || order.toSet().length != order.length || order.any((key) => !records.containsKey(key))) {
           throw const SceneResyncRequired('Scene order does not match its nodes');
         }
-        final parents = <String, int>{};
-        nodes = [];
-        for (final key in order) {
+        Map<String, dynamic> resolveNode(String key, Map<String, int> places) {
           final node = records[key]!;
           final parent = node['parent'];
-          if (parent != null && (parent is! String || !parents.containsKey(parent))) {
+          if (parent != null && (parent is! String || !places.containsKey(parent) || places[parent]! >= places[key]!)) {
             throw SceneResyncRequired('Unknown or out-of-order parent of $key');
           }
           _matrix(node['world']);
@@ -110,8 +112,18 @@ final class SceneGeometryCache {
             }
           }
           if (node['visible'] is! bool) throw const SceneResyncRequired('Invalid node visibility');
-          nodes.add(_geometry({...node, 'parent': parent == null ? -1 : parents[parent]}, geometries, released));
-          parents[key] = nodes.length - 1;
+          return _geometry({...node, 'parent': parent == null ? -1 : places[parent]}, geometries, released);
+        }
+        // A delta that only changes nodes already in place leaves the order and every other node as
+        // the last packet resolved them, so only what it changed is checked and resolved again.
+        final inPlace = !full && json['order'] == null && released.isEmpty && removed.isEmpty &&
+            _resolved.length == order.length && touched.every(_places.containsKey);
+        if (inPlace) {
+          nodes = List.of(_resolved);
+          for (final key in touched) { nodes[places[key]!] = resolveNode(key, places); }
+        } else {
+          places = <String, int>{for (var i = 0; i < order.length; i++) order[i]: i};
+          nodes = [for (final key in order) resolveNode(key, places)];
         }
       } else {
         nodes = (frame['nodes'] as List).map((raw) =>
@@ -124,6 +136,8 @@ final class SceneGeometryCache {
       if (versioned) {
         _nodes = records;
         _order = order;
+        _resolved = nodes;
+        _places = places;
         _generation = generation as int;
         _needsResync = false;
       }

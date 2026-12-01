@@ -259,6 +259,42 @@ void main() {
     await renderer.dispose();
   });
 
+  test('a delta that only changes nodes in place resolves just those nodes', () {
+    const identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    List<double> at(double x) => [...identity]..[12] = x;
+    final cache = SceneGeometryCache();
+    final camera = {'orthographic': true, 'projection': identity, 'world': identity};
+    final fields = {'version': 1, 'removed': <String>[], 'released': <String>[], 'geometries': <String, Object>{}};
+    Map<String, Object?> node(int id, String? parent) =>
+        {'id': id, 'parent': parent, 'kind': 'group', 'visible': true, 'world': at(id.toDouble())};
+    final first = SceneFrame.fromJson({
+      ...fields, 'full': true, 'generation': 1, 'order': ['1', '2'], 'changes': <Object>[],
+      'frame': {'camera': camera, 'nodes': [node(1, null), node(2, '1')]},
+    }, geometryCache: cache);
+    final moved = SceneFrame.fromJson({
+      ...fields, 'full': false, 'generation': 2, 'frame': {'camera': camera, 'nodes': <Object>[]},
+      'changes': [{'id': 2, 'world': at(9)}],
+    }, geometryCache: cache);
+    expect(identical(moved.nodes[0], first.nodes[0]), isTrue);
+    expect(moved.nodes[1]['world'], at(9));
+    expect(moved.nodes[1]['parent'], 0);
+    // a delta that adds a node is resolved in full, in its new order
+    final grown = SceneFrame.fromJson({
+      ...fields, 'full': false, 'generation': 3, 'order': ['1', '3', '2'], 'changes': <Object>[],
+      'frame': {'camera': camera, 'nodes': [node(3, '1')]},
+    }, geometryCache: cache);
+    expect(grown.nodes.map((n) => n['id']), [1, 3, 2]);
+    expect(grown.nodes[2]['world'], at(9));
+    expect(grown.nodes[2]['parent'], 0);
+    // and an in-place change after it uses the new places
+    final again = SceneFrame.fromJson({
+      ...fields, 'full': false, 'generation': 4, 'frame': {'camera': camera, 'nodes': <Object>[]},
+      'changes': [{'id': 2, 'visible': false}],
+    }, geometryCache: cache);
+    expect(again.nodes[2]['visible'], false);
+    expect(again.nodes[1]['id'], 3);
+  });
+
   test('a hosted delta looks again only at the nodes it changed', () async {
     const channel = MethodChannel('world.ai/scene-delta');
     final calls = <Map>[];
