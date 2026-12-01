@@ -98,7 +98,7 @@ class WorldRendererBridge(
                     }
                     renderer.applyScene(call.argument<Number>("generation")?.toLong() ?: error("generation missing"),
                         call.argument<Boolean>("full") ?: error("full missing"),
-                        call.argument<List<String>>("meshIds") ?: error("meshIds missing"), meshes, transforms, opacities,
+                        call.argument<List<String>>("meshIds"), meshes, transforms, opacities,
                         call.argument<List<String>>("removed") ?: error("removed missing"), {
                             renderer.sceneFrame(projection, world, frame.argument<Int>("background") ?: 0x080b18,
                                 frame.argument<List<Map<String, Any>>>("lights") ?: emptyList(),
@@ -396,13 +396,16 @@ private class GLWorldRenderer(
     }
 
     /** One turn on the GL thread: no draw can observe a partially applied generation. */
-    fun applyScene(generation: Long, full: Boolean, meshIds: List<String>, updates: Map<String, Mesh>,
+    fun applyScene(generation: Long, full: Boolean, meshIds: List<String>?, updates: Map<String, Mesh>,
         transforms: Map<String, List<MeshTransform>>, opacities: Map<String, Float>,
         removed: List<String>, globals: () -> Unit, reply: (Result<Unit>) -> Unit) {
         if (!running || !handler.post {
             val outcome = runCatching {
-                sceneGeneration.validate(generation, full, pending.keys + gpu.keys, updates.keys, removed, meshIds)
-                check(transforms.isEmpty() || meshIds.toHashSet().containsAll(transforms.keys)) {
+                // a scene that keeps the order it had sends none, and every mesh it names is one held
+                sceneGeneration.validate(generation, full, { pending.keys + gpu.keys }, { it in pending || it in gpu },
+                    updates.keys, removed, meshIds)
+                val order = meshIds?.toHashSet()
+                check(transforms.keys.all { if (order != null) it in order else it in pending || it in gpu || it in updates }) {
                     "scene transform names an unknown mesh"
                 }
                 sceneValid = false
@@ -420,7 +423,7 @@ private class GLWorldRenderer(
                 opacities.forEach { (id, opacity) -> if (id !in pending) gpu[id]?.opacity = opacity }
                 globals()
                 sceneGeneration.commit(generation)
-                sceneMeshOrder = meshIds.toList()
+                if (meshIds != null) sceneMeshOrder = meshIds.toList()
                 sceneValid = true
                 changed = true
             }

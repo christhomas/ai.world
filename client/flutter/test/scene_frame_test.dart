@@ -373,7 +373,8 @@ void main() {
     expect(moved.touched, {'1'});
     await pipeline.draw(moved);
     expect(calls.last['meshes'], isEmpty);
-    expect(calls.last['meshIds'], ['scene:1', 'scene:2']);
+    // the order is as it was, so it is not sent again
+    expect(calls.last['meshIds'], isNull);
     expect(placementsOf(calls.last)!.keys, ['scene:1']);
     expect(calls.last['removed'], isEmpty);
 

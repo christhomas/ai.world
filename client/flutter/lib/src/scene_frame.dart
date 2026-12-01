@@ -137,6 +137,8 @@ final class FlutterFramePipeline {
   /// vertices, so fading rain sends a number instead of its every drop again.
   Map<String, double> _opacities = {};
   Object? _season;
+  /// The draw order last sent: a scene that keeps it sends none, rather than a thousand names again.
+  List<String> _sentOrder = const [];
   /// Instanced nodes seen to move. GLES2 draws a placed instance with a call of its own, so a node
   /// is baked into one buffer, drawn at once, until its instances first move; then its one copy of
   /// the geometry is placed per instance from then on, and moving costs no more uploads.
@@ -324,13 +326,16 @@ final class FlutterFramePipeline {
       uploads.add(mesh);
     }
     final removed = _mounted.difference(next).toList();
+    final order = next.toList();
+    var sameOrder = !frame.full && removed.isEmpty && order.length == _sentOrder.length;
+    for (var i = 0; sameOrder && i < order.length; i++) { sameOrder = order[i] == _sentOrder[i]; }
     if (frame.generation case final generation?) {
       final prepared = timing?.now;
       await renderer.applyScene(generation: generation, full: frame.full,
         projection: Float32List.fromList(projection), world: Float32List.fromList(world),
         background: frame.background ?? 0x080b18, renderTimeMs: frame.renderTimeMs,
         fog: frame.fog, coast: frame.coast, nodes: lights, cutaway: cutaway,
-        meshes: uploads, removed: frame.full ? [] : removed, meshIds: next.toList(), transforms: transforms,
+        meshes: uploads, removed: frame.full ? [] : removed, meshIds: sameOrder ? null : order, transforms: transforms,
         opacities: opacityChanges);
       if (timing != null) {
         final ready = timing.now;
@@ -353,6 +358,7 @@ final class FlutterFramePipeline {
     }
     _needsFull = false;
     _season = seasonState;
+    _sentOrder = order;
     _opacities = opacities;
     _moving.retainAll(next);
     _worldMatrices = worldMatrices;
