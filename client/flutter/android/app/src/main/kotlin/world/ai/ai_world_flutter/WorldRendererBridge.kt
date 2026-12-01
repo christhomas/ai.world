@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 class WorldRendererBridge(
     private val textures: TextureRegistry,
@@ -179,8 +180,11 @@ private data class MeshTransform(val world: FloatArray, val normal: FloatArray, 
 private data class GpuMesh(val parts: List<GpuPart>,
     val castShadow: Boolean, val receiveShadow: Boolean, val opacity: Float, val emissive: FloatArray,
     val blend: String, val depthWrite: Boolean, val depthTest: Boolean, val doubleSided: Boolean, val backSide: Boolean,
-    val renderOrder: Int, val transparent: Boolean, val localCenter: FloatArray) {
+    val renderOrder: Int, val transparent: Boolean, val localCenter: FloatArray, val localRadius: Float) {
     var center = localCenter
+        private set
+    /** How far from [center] the mesh reaches, in the world, for culling it against the camera. */
+    var radius = localRadius
         private set
     var transform: MeshTransform? = null
         private set
@@ -192,6 +196,27 @@ private data class GpuMesh(val parts: List<GpuPart>,
         center = if (model == null) localCenter else FloatArray(3) { axis ->
             model[axis] * x + model[4 + axis] * y + model[8 + axis] * z + model[12 + axis]
         }
+        radius = if (model == null) localRadius else localRadius * maxOf(
+            sqrt(model[0] * model[0] + model[1] * model[1] + model[2] * model[2]),
+            sqrt(model[4] * model[4] + model[5] * model[5] + model[6] * model[6]),
+            sqrt(model[8] * model[8] + model[9] * model[9] + model[10] * model[10]))
+    }
+
+    /**
+     * Whether any of the mesh's bounding sphere is inside the clip volume of [mvp] (column-major),
+     * from the six planes of the matrix (Gribb and Hartmann). The sphere is padded for what the
+     * vertex shader moves: swaying plants and flowing water.
+     */
+    fun inView(mvp: FloatArray): Boolean {
+        val reach = radius * 1.1f + 1f
+        val (x, y, z) = center
+        for (row in 0..2) for (sign in intArrayOf(1, -1)) {
+            val a = mvp[3] + sign * mvp[row]; val b = mvp[7] + sign * mvp[4 + row]
+            val c = mvp[11] + sign * mvp[8 + row]; val d = mvp[15] + sign * mvp[12 + row]
+            val length = sqrt(a * a + b * b + c * c)
+            if (length > 0f && (a * x + b * y + c * z + d) / length < -reach) return false
+        }
+        return true
     }
 }
 
@@ -567,8 +592,15 @@ private class GLWorldRenderer(
             val center = FloatArray(3)
             for (vertex in 0 until count) for (axis in 0..2) center[axis] += mesh.vertices[vertex * stride + axis]
             if (count > 0) for (axis in 0..2) center[axis] /= count
+            var reach = 0f
+            for (vertex in 0 until count) {
+                val dx = mesh.vertices[vertex * stride] - center[0]
+                val dy = mesh.vertices[vertex * stride + 1] - center[1]
+                val dz = mesh.vertices[vertex * stride + 2] - center[2]
+                reach = maxOf(reach, dx * dx + dy * dy + dz * dz)
+            }
             gpu[id] = GpuMesh(parts, mesh.castShadow, mesh.receiveShadow, mesh.opacity, mesh.emissive, mesh.blend,
-                mesh.depthWrite, mesh.depthTest, mesh.doubleSided, mesh.backSide, mesh.renderOrder, mesh.transparent, center)
+                mesh.depthWrite, mesh.depthTest, mesh.doubleSided, mesh.backSide, mesh.renderOrder, mesh.transparent, center, sqrt(reach))
                 .apply { place(meshTransforms[id]) }
         }
         pending.clear()
@@ -623,7 +655,7 @@ private class GLWorldRenderer(
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, coastTexture)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uCoast"), 1)
         GLES30.glUniform4fv(GLES30.glGetUniformLocation(program, "uCoastArea"), 1, coastArea, 0)
-        drawMeshes(program, false)
+        drawMeshes(program, false, matrices.first)
         if (armed.isNotEmpty()) {
             val shot = runCatching { readBack() }
             // whichever of this thread and disposal takes a reply off the list is the one that answers it
@@ -635,6 +667,9 @@ private class GLWorldRenderer(
         if (timing && swapped && gpu.isNotEmpty()) recordDraw(began, uploaded, uploads)
         handler.postDelayed(::drawLoop, 16)
     }
+
+    private var drawnMeshes = 0
+    private var offeredMeshes = 0
 
     private fun recordDraw(began: Long, uploaded: Long, uploads: Boolean) {
         val done = System.nanoTime()
@@ -659,7 +694,7 @@ private class GLWorldRenderer(
             return "${times.size}x/${median}ms/${p95}ms"
         }
         android.util.Log.i("AIWorldRenderer",
-            "TV_PIPELINE gl ${viewportWidth}x${viewportHeight} ${ms}ms draw=${summary(drawTimes)} upload=${summary(uploadTimes)}")
+            "TV_PIPELINE gl ${viewportWidth}x${viewportHeight} ${ms}ms draw=${summary(drawTimes)} upload=${summary(uploadTimes)} meshes=$drawnMeshes/$offeredMeshes")
         reportAt = done
         drawTimes.clear()
         uploadTimes.clear()
@@ -697,12 +732,15 @@ private class GLWorldRenderer(
         GLES30.glUseProgram(shadowProgram)
         uniformMatrix(shadowProgram, "uMvp", lightMvp)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(shadowProgram, "uTime"), time)
-        drawMeshes(shadowProgram, true)
+        drawMeshes(shadowProgram, true, null)
     }
 
-    private fun drawMeshes(activeProgram: Int, shadow: Boolean) {
+    /** Draws the meshes; with [view], only those whose bounds reach into that clip volume. */
+    private fun drawMeshes(activeProgram: Int, shadow: Boolean, view: FloatArray?) {
         val camera = sceneWorld?.copyOfRange(12, 15) ?: target
-        val meshes = sceneMeshOrder?.mapNotNull { gpu[it] } ?: gpu.values.toList()
+        val all = sceneMeshOrder?.mapNotNull { gpu[it] } ?: gpu.values.toList()
+        val meshes = if (view == null) all else all.filter { it.inView(view) }
+        if (timing && !shadow) { drawnMeshes = meshes.size; offeredMeshes = all.size }
         val ordered = meshes.sortedWith(compareBy<GpuMesh> { it.renderOrder }
             .thenBy { if (it.transparent) 1 else 0 }
             .thenBy { mesh ->
