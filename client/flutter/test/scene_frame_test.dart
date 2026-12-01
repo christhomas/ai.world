@@ -177,7 +177,7 @@ void main() {
     final pipeline = FlutterFramePipeline(renderer, retainTransforms: true);
     final cache = SceneGeometryCache();
     const identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
-    final at = (double x) => [...identity]..[12] = x;
+    List<double> at(double x) => [...identity]..[12] = x;
     final frame = {
       'camera': {'orthographic': true, 'projection': identity, 'world': identity},
       'nodes': <Object>[],

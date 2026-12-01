@@ -111,11 +111,13 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
       _pendingInput.clear();
       await _video.invokeMethod<void>('close');
       _connecting = false;
-      if (mounted) setState(() {
-        _ready = false;
-        _failed = true;
-        _status = 'AI World stream stopped. Press OK to reconnect.';
-      });
+      if (mounted) {
+        setState(() {
+          _ready = false;
+          _failed = true;
+          _status = 'AI World stream stopped. Press OK to reconnect.';
+        });
+      }
     }
   }
 
