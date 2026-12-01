@@ -3,9 +3,27 @@ import { expandForFlutter } from '../render/flutter-frame';
 
 type Node = FrameDescription['nodes'][number];
 type Wire = Record<string, unknown>;
-type NodeChange = Pick<Node, 'id' | 'part'> & Partial<Pick<Node, 'world' | 'visible' | 'instanceMatrices'>>;
+type NodeChange = Pick<Node, 'id' | 'part'> & Partial<Pick<Node, 'world' | 'visible'>>
+  & { instanceMatrices?: Node['instanceMatrices'] | string };
+export type PackInstanceMatrices = (matrices: Float32Array) => string;
+/** A typed array as the app unpacks it: its element type, little-endian, then its bytes in base64. */
+export type PackArray = (values: Float32Array | Uint16Array | Uint32Array) => string;
 const keyOf = (node: Pick<Node, 'id' | 'part'>) => node.part === undefined ? `${node.id}` : `${node.id}.${node.part}`;
-const same = (value: unknown): string => JSON.stringify(value, plainArrays);
+/**
+ * A string that is equal for equal values, to tell what changed since the last packet. It is only
+ * ever compared with another made here, never sent. A replacer would cost a call for every key of
+ * every node each step, so typed arrays, which a node carries only at its top level, are joined
+ * here; one nested deeper still compares exactly, as JSON's object of its indices.
+ */
+const same = (value: unknown): string => {
+  if (ArrayBuffer.isView(value)) return `#${(value as Float32Array).join(',')}`;
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return `${JSON.stringify(value)}`;
+  let key = '{';
+  for (const [name, field] of Object.entries(value)) {
+    key += `${JSON.stringify(name)}:${ArrayBuffer.isView(field) ? `#${(field as Float32Array).join(',')}` : JSON.stringify(field)},`;
+  }
+  return `${key}}`;
+};
 
 /** Versioned local scene channel. A full packet replaces the admitted scene; a delta edits it. */
 export interface ScenePacket {
@@ -50,7 +68,20 @@ export class ScenePackets {
   private nodes = new Map<string, { shape: string; world: string; visible: boolean; instances: string }>();
   private order: string[] = [];
 
-  constructor(private readonly budget = 300_000, private readonly keep = 4) {}
+  constructor(private readonly budget = 300_000, private readonly keep = 4,
+    private readonly packInstances?: PackInstanceMatrices, private readonly packArray?: PackArray) {}
+
+  /** Geometry as sent: its typed arrays packed when the app asked, as JSON numbers otherwise. */
+  private geometry(node: Node): ScenePacket['geometries'][string] {
+    const pack = this.packArray;
+    if (!pack) return { attributes: node.attributes, indices: node.indices };
+    const packable = (values: unknown): values is Float32Array | Uint16Array | Uint32Array =>
+      values instanceof Float32Array || values instanceof Uint16Array || values instanceof Uint32Array;
+    const attributes = node.attributes && Object.fromEntries(Object.entries(node.attributes).map(([name, attribute]) =>
+      [name, packable(attribute.values) ? { ...attribute, values: pack(attribute.values) } : attribute]));
+    const indices = packable(node.indices) ? pack(node.indices) : node.indices;
+    return { attributes, indices } as unknown as ScenePacket['geometries'][string];
+  }
 
   /** Geometry this many numbers large is sent in one packet at most. */
   get numbersPerPacket(): number { return this.budget; }
@@ -82,7 +113,7 @@ export class ScenePackets {
           const size = Object.values(node.attributes ?? {}).reduce((n, a) => n + a.values.length, 0) + (node.indices?.length ?? 0);
           if (spent > 0 && spent + size > this.budget) { kept[at] = null; withheld++; continue; }
           spent += size;
-          geometries[id] = { attributes: node.attributes, indices: node.indices };
+          geometries[id] = this.geometry(node);
         }
         this.sent.set(id, packet);
         rest.geometryId = id;
@@ -91,8 +122,12 @@ export class ScenePackets {
       }
       kept[at] = key;
       order.push(key);
+      if (this.packInstances && ArrayBuffer.isView(node.instanceMatrices)) {
+        rest.instanceMatrices = this.packInstances(node.instanceMatrices);
+      }
       const { world, visible, instanceMatrices, ...shape } = rest;
-      const snapshot = { shape: same(shape), world: same(world), visible: node.visible, instances: same(instanceMatrices ?? null) };
+      const snapshot = { shape: same(shape), world: same(world), visible: node.visible,
+        instances: typeof instanceMatrices === 'string' ? instanceMatrices : same(instanceMatrices ?? null) };
       next.set(key, snapshot);
       const before = this.nodes.get(key);
       if (this.full || !before || before.shape !== snapshot.shape
@@ -101,7 +136,9 @@ export class ScenePackets {
         const change: NodeChange = { id: node.id, ...(node.part === undefined ? {} : { part: node.part }) };
         if (before.world !== snapshot.world) change.world = node.world;
         if (before.visible !== visible) change.visible = node.visible;
-        if (before.instances !== snapshot.instances) change.instanceMatrices = node.instanceMatrices;
+        if (before.instances !== snapshot.instances) {
+          change.instanceMatrices = typeof instanceMatrices === 'string' ? instanceMatrices : node.instanceMatrices;
+        }
         if (change.world !== undefined || change.visible !== undefined || change.instanceMatrices !== undefined) changes.push(change);
       }
     }

@@ -78,6 +78,369 @@ void main() {
     }
   });
 
+  test('hosted Float32 instance transforms survive full packets and deltas', () {
+    const identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    String pack(List<double> values) {
+      final bytes = ByteData(values.length * 4);
+      for (var i = 0; i < values.length; i++) {
+        bytes.setFloat32(i * 4, values[i], Endian.little);
+      }
+      return 'f32le:${base64Encode(bytes.buffer.asUint8List())}';
+    }
+    final cache = SceneGeometryCache();
+    final frame = {
+      'camera': {'orthographic': true, 'projection': identity, 'world': identity},
+      'nodes': <Object>[],
+    };
+    final common = {'version': 1, 'removed': <String>[], 'released': <String>[], 'geometries': <String, Object>{}};
+    final full = SceneFrame.fromJson({
+      ...common, 'full': true, 'generation': 1, 'order': ['1'], 'changes': <Object>[],
+      'frame': {...frame, 'nodes': [{
+        'id': 1, 'parent': null, 'kind': 'instances', 'visible': true, 'world': identity,
+        'instanceMatrices': pack(identity),
+      }]},
+    }, geometryCache: cache);
+    expect(full.nodes.single['instanceMatrices'], isA<Float32List>());
+    expect(full.nodes.single['instanceMatrices'], identity);
+    final moved = [...identity]..[12] = 3.125;
+    Map<String, dynamic> delta(int generation, String instances) => {
+      ...common, 'full': false, 'generation': generation, 'frame': frame,
+      'changes': [{'id': 1, 'instanceMatrices': instances}],
+    };
+    expect(SceneFrame.fromJson(delta(2, pack(moved)), geometryCache: cache)
+      .nodes.single['instanceMatrices'], moved);
+    expect(() => SceneFrame.fromJson(delta(3, 'f32le:AA=='), geometryCache: cache),
+      throwsA(isA<SceneResyncRequired>()));
+    expect(cache.needsResync, isTrue);
+  });
+
+  test('hosted packed geometry arrives as typed arrays', () {
+    const identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    String floats(List<double> values) {
+      final bytes = ByteData(values.length * 4);
+      for (var i = 0; i < values.length; i++) {
+        bytes.setFloat32(i * 4, values[i], Endian.little);
+      }
+      return 'f32le:${base64Encode(bytes.buffer.asUint8List())}';
+    }
+    String shorts(List<int> values) {
+      final bytes = ByteData(values.length * 2);
+      for (var i = 0; i < values.length; i++) {
+        bytes.setUint16(i * 2, values[i], Endian.little);
+      }
+      return 'u16le:${base64Encode(bytes.buffer.asUint8List())}';
+    }
+    final frame = SceneFrame.fromJson({
+      'version': 1, 'full': true, 'generation': 1, 'order': ['1'], 'changes': <Object>[],
+      'removed': <String>[], 'released': <String>[],
+      'frame': {'camera': {'orthographic': true, 'projection': identity, 'world': identity}, 'nodes': [{
+        'id': 1, 'parent': null, 'kind': 'mesh', 'visible': true, 'world': identity, 'geometryId': 'g1',
+        'material': {'intent': 'lit'},
+      }]},
+      'geometries': {'g1': {'attributes': {
+        'position': {'size': 3, 'values': floats([0, 0, 0, 1.5, 0, 0, 0, 1, 0])},
+      }, 'indices': shorts([0, 1, 2])}},
+    }, geometryCache: SceneGeometryCache());
+    final node = frame.nodes.single;
+    final values = (node['attributes'] as Map)['position']['values'];
+    expect(values, isA<Float32List>());
+    expect(values, [0, 0, 0, 1.5, 0, 0, 0, 1, 0]);
+    expect(node['indices'], isA<Uint16List>());
+    expect(node['indices'], [0, 1, 2]);
+    expect(() => SceneFrame.fromJson({
+      'version': 1, 'full': true, 'generation': 2, 'order': <String>[], 'changes': <Object>[],
+      'removed': <String>[], 'released': <String>[],
+      'frame': {'camera': {'orthographic': true, 'projection': identity, 'world': identity}, 'nodes': <Object>[]},
+      'geometries': {'g2': {'attributes': {'position': {'size': 3, 'values': 'f64le:AAAA'}}}},
+    }, geometryCache: SceneGeometryCache()), throwsA(isA<SceneResyncRequired>()));
+  });
+
+  test('hosted GLES2 sends a moving mesh transform without rebuilding its buffers', () async {
+    const channel = MethodChannel('world.ai/retained-transforms');
+    final calls = <Map>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'create') return 71;
+      if (call.method == 'applyScene') calls.add(call.arguments as Map);
+      return null;
+    });
+    final renderer = await NativeWorldRenderer.create(width: 1280, height: 720, channel: channel);
+    final pipeline = FlutterFramePipeline(renderer, retainTransforms: true);
+    final cache = SceneGeometryCache();
+    const identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    final translated = [...identity]..[12] = 5;
+    final frame = {
+      'camera': {'orthographic': true, 'projection': identity, 'world': identity},
+      'nodes': <Object>[],
+    };
+    final fields = {'version': 1, 'removed': <String>[], 'released': <String>[]};
+    await pipeline.draw(SceneFrame.fromJson({
+      ...fields, 'full': true, 'generation': 1, 'order': ['1'], 'changes': <Object>[],
+      'frame': {...frame, 'nodes': [{
+        'id': 1, 'parent': null, 'kind': 'mesh', 'visible': true, 'world': translated, 'geometryId': 'g1',
+        'material': {'intent': 'lit'},
+      }]},
+      'geometries': {'g1': {'attributes': {
+        'position': {'size': 3, 'values': <double>[0, 0, 0, 1, 0, 0, 0, 1, 0]},
+      }, 'indices': [0, 1, 2]}},
+    }, geometryCache: cache));
+    final first = calls.single;
+    expect((((first['meshes'] as List).single as Map)['vertices'] as Float32List).first, 0);
+    expect(placementsOf(first)!['scene:1']!['world'], translated);
+
+    final reflected = [...translated]..[0] = -2..[12] = 6;
+    Map<String, dynamic> delta(int generation, List<double> matrix) => {
+      ...fields, 'full': false, 'generation': generation, 'frame': frame, 'geometries': <String, Object>{},
+      'changes': [{'id': 1, 'world': matrix}],
+    };
+    await pipeline.draw(SceneFrame.fromJson(delta(2, reflected), geometryCache: cache));
+    expect(calls.last['meshes'], isEmpty);
+    final transform = placementsOf(calls.last)!['scene:1'] as Map;
+    expect(transform['world'], reflected);
+    expect((transform['normal'] as Float32List).first, -0.5);
+    expect(transform['mirrored'], true);
+    await pipeline.draw(SceneFrame.fromJson(delta(3, reflected), geometryCache: cache));
+    expect(calls.last['meshes'], isEmpty);
+    expect(placementsOf(calls.last), isNull);
+    await renderer.dispose();
+  });
+
+  test('hosted GLES2 places seasoned instances natively unless frost needs their colours baked', () async {
+    const channel = MethodChannel('world.ai/seasoned-instances');
+    final calls = <Map>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'create') return 74;
+      if (call.method == 'applyScene') calls.add(call.arguments as Map);
+      return null;
+    });
+    final renderer = await NativeWorldRenderer.create(width: 1280, height: 720, channel: channel);
+    const identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    List<double> at(double x) => [...identity]..[12] = x;
+    Future<Map> draw(double frost) async {
+      final pipeline = FlutterFramePipeline(renderer, retainTransforms: true);
+      final cache = SceneGeometryCache();
+      await pipeline.draw(SceneFrame.fromJson({
+        'version': 1, 'removed': <String>[], 'released': <String>[],
+        'full': true, 'generation': 1, 'order': ['1'], 'changes': <Object>[],
+        'frame': {
+          'camera': {'orthographic': true, 'projection': identity, 'world': identity},
+          'season': {'multiply': [0.5, 1, 1], 'frost': frost, 'snow': 0xffffff},
+          'nodes': [{
+            'id': 1, 'parent': null, 'kind': 'instances', 'visible': true, 'world': identity, 'geometryId': 'g1',
+            'material': {'intent': 'lit', 'effects': ['season']}, 'instanceMatrices': <double>[...at(1), ...at(2)],
+            'instanceColours': <double>[0.5, 0.5, 0.5, 1, 1, 1],
+          }],
+        },
+        'geometries': {'g1': {'attributes': {
+          'position': {'size': 3, 'values': <double>[0, 0, 0, 1, 0, 0, 0, 1, 0]},
+        }, 'indices': [0, 1, 2]}},
+      }, geometryCache: cache));
+      // its instances move, which is when a node stops being baked if its colours allow it
+      await pipeline.draw(SceneFrame.fromJson({
+        'version': 1, 'removed': <String>[], 'released': <String>[], 'full': false, 'generation': 2,
+        'frame': {
+          'camera': {'orthographic': true, 'projection': identity, 'world': identity},
+          'season': {'multiply': [0.5, 1, 1], 'frost': frost, 'snow': 0xffffff}, 'nodes': <Object>[],
+        },
+        'geometries': <String, Object>{},
+        'changes': [{'id': 1, 'instanceMatrices': <double>[...at(3), ...at(4)]}],
+      }, geometryCache: cache));
+      return calls.last;
+    }
+    final summer = await draw(0);
+    final mesh = (summer['meshes'] as List).single as Map;
+    expect((mesh['vertices'] as Float32List).length, 3 * RenderMesh.floatsPerVertex);
+    expect((mesh['vertices'] as Float32List)[6], closeTo(0.5, 1e-6));
+    expect((placementsOf(summer)!['scene:1'] as Map)['tints'], [0.5, 0.5, 0.5, 1, 1, 1]);
+    final winter = await draw(0.5);
+    expect(((winter['meshes'] as List).single as Map)['vertices'] as Float32List, hasLength(6 * RenderMesh.floatsPerVertex));
+    expect(placementsOf(winter), isNull);
+    await renderer.dispose();
+  });
+
+  test('a delta that only changes nodes in place resolves just those nodes', () {
+    const identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    List<double> at(double x) => [...identity]..[12] = x;
+    final cache = SceneGeometryCache();
+    final camera = {'orthographic': true, 'projection': identity, 'world': identity};
+    final fields = {'version': 1, 'removed': <String>[], 'released': <String>[], 'geometries': <String, Object>{}};
+    Map<String, Object?> node(int id, String? parent) =>
+        {'id': id, 'parent': parent, 'kind': 'group', 'visible': true, 'world': at(id.toDouble())};
+    final first = SceneFrame.fromJson({
+      ...fields, 'full': true, 'generation': 1, 'order': ['1', '2'], 'changes': <Object>[],
+      'frame': {'camera': camera, 'nodes': [node(1, null), node(2, '1')]},
+    }, geometryCache: cache);
+    final moved = SceneFrame.fromJson({
+      ...fields, 'full': false, 'generation': 2, 'frame': {'camera': camera, 'nodes': <Object>[]},
+      'changes': [{'id': 2, 'world': at(9)}],
+    }, geometryCache: cache);
+    expect(identical(moved.nodes[0], first.nodes[0]), isTrue);
+    expect(moved.nodes[1]['world'], at(9));
+    expect(moved.nodes[1]['parent'], 0);
+    // a delta that adds a node is resolved in full, in its new order
+    final grown = SceneFrame.fromJson({
+      ...fields, 'full': false, 'generation': 3, 'order': ['1', '3', '2'], 'changes': <Object>[],
+      'frame': {'camera': camera, 'nodes': [node(3, '1')]},
+    }, geometryCache: cache);
+    expect(grown.nodes.map((n) => n['id']), [1, 3, 2]);
+    expect(grown.nodes[2]['world'], at(9));
+    expect(grown.nodes[2]['parent'], 0);
+    // and an in-place change after it uses the new places
+    final again = SceneFrame.fromJson({
+      ...fields, 'full': false, 'generation': 4, 'frame': {'camera': camera, 'nodes': <Object>[]},
+      'changes': [{'id': 2, 'visible': false}],
+    }, geometryCache: cache);
+    expect(again.nodes[2]['visible'], false);
+    expect(again.nodes[1]['id'], 3);
+  });
+
+  test('a fading mesh sends its opacity, not its geometry again', () async {
+    const channel = MethodChannel('world.ai/scene-opacity');
+    final calls = <Map>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'create') return 75;
+      if (call.method == 'applyScene') calls.add(call.arguments as Map);
+      return null;
+    });
+    final renderer = await NativeWorldRenderer.create(width: 1280, height: 720, channel: channel);
+    final pipeline = FlutterFramePipeline(renderer, retainTransforms: true);
+    final cache = SceneGeometryCache();
+    const identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    final camera = {'orthographic': true, 'projection': identity, 'world': identity};
+    final fields = {'version': 1, 'removed': <String>[], 'released': <String>[], 'changes': <Object>[]};
+    Map<String, Object?> rain(double opacity) => {
+      'id': 1, 'parent': null, 'kind': 'mesh', 'visible': true, 'world': identity, 'geometryId': 'g1',
+      'material': {'intent': 'lit', 'transparent': true, 'opacity': opacity},
+    };
+    await pipeline.draw(SceneFrame.fromJson({
+      ...fields, 'full': true, 'generation': 1, 'order': ['1'],
+      'frame': {'camera': camera, 'nodes': [rain(0.5)]},
+      'geometries': {'g1': {'attributes': {
+        'position': {'size': 3, 'values': <double>[0, 0, 0, 1, 0, 0, 0, 1, 0]},
+      }, 'indices': [0, 1, 2]}},
+    }, geometryCache: cache));
+    expect(((calls.single['meshes'] as List).single as Map)['opacity'], 0.5);
+    await pipeline.draw(SceneFrame.fromJson({
+      ...fields, 'full': false, 'generation': 2, 'geometries': <String, Object>{},
+      'frame': {'camera': camera, 'nodes': [rain(0.4)]},
+    }, geometryCache: cache));
+    expect(calls.last['meshes'], isEmpty);
+    expect(calls.last['opacities'], {'scene:1': 0.4});
+    await renderer.dispose();
+  });
+
+  test('a hosted delta looks again only at the nodes it changed', () async {
+    const channel = MethodChannel('world.ai/scene-delta');
+    final calls = <Map>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'create') return 73;
+      if (call.method == 'applyScene') calls.add(call.arguments as Map);
+      return null;
+    });
+    final renderer = await NativeWorldRenderer.create(width: 1280, height: 720, channel: channel);
+    final pipeline = FlutterFramePipeline(renderer, retainTransforms: true);
+    final cache = SceneGeometryCache();
+    const identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    List<double> at(double x) => [...identity]..[12] = x;
+    final frame = {
+      'camera': {'orthographic': true, 'projection': identity, 'world': identity},
+      'nodes': <Object>[],
+    };
+    final fields = {'version': 1, 'removed': <String>[], 'released': <String>[]};
+    Map<String, Object?> node(int id, String geometry) => {
+      'id': id, 'parent': null, 'kind': 'mesh', 'visible': true, 'world': at(id.toDouble()), 'geometryId': geometry,
+      'material': {'intent': 'lit'},
+    };
+    final first = SceneFrame.fromJson({
+      ...fields, 'full': true, 'generation': 1, 'order': ['1', '2'], 'changes': <Object>[],
+      'frame': {...frame, 'nodes': [node(1, 'g1'), node(2, 'g2')]},
+      'geometries': {for (final g in ['g1', 'g2']) g: {'attributes': {
+        'position': {'size': 3, 'values': <double>[0, 0, 0, 1, 0, 0, 0, 1, 0]},
+      }, 'indices': [0, 1, 2]}},
+    }, geometryCache: cache);
+    expect(first.touched, isNull);
+    await pipeline.draw(first);
+    expect((calls.single['meshes'] as List).length, 2);
+
+    Map<String, dynamic> delta(int generation, Map<String, Object> change) => {
+      ...fields, 'full': false, 'generation': generation, 'frame': frame, 'geometries': <String, Object>{},
+      'changes': [change],
+    };
+    final moved = SceneFrame.fromJson(delta(2, {'id': 1, 'world': at(5)}), geometryCache: cache);
+    expect(moved.touched, {'1'});
+    await pipeline.draw(moved);
+    expect(calls.last['meshes'], isEmpty);
+    // the order is as it was, so it is not sent again
+    expect(calls.last['meshIds'], isNull);
+    expect(placementsOf(calls.last)!.keys, ['scene:1']);
+    expect(calls.last['removed'], isEmpty);
+
+    // the node left alone last time is still looked at when a later delta changes it
+    await pipeline.draw(SceneFrame.fromJson(delta(3, {'id': 2, 'visible': false}), geometryCache: cache));
+    expect(calls.last['meshIds'], ['scene:1']);
+    expect(calls.last['removed'], ['scene:2']);
+    await renderer.dispose();
+  });
+
+  test('hosted GLES2 moves instances by their matrices without rebuilding their buffers', () async {
+    const channel = MethodChannel('world.ai/retained-instances');
+    final calls = <Map>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'create') return 72;
+      if (call.method == 'applyScene') calls.add(call.arguments as Map);
+      return null;
+    });
+    final renderer = await NativeWorldRenderer.create(width: 1280, height: 720, channel: channel);
+    final pipeline = FlutterFramePipeline(renderer, retainTransforms: true);
+    final cache = SceneGeometryCache();
+    const identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    List<double> at(double x) => [...identity]..[12] = x;
+    final frame = {
+      'camera': {'orthographic': true, 'projection': identity, 'world': identity},
+      'nodes': <Object>[],
+    };
+    final fields = {'version': 1, 'removed': <String>[], 'released': <String>[]};
+    await pipeline.draw(SceneFrame.fromJson({
+      ...fields, 'full': true, 'generation': 1, 'order': ['1'], 'changes': <Object>[],
+      'frame': {...frame, 'nodes': [{
+        'id': 1, 'parent': null, 'kind': 'instances', 'visible': true, 'world': identity, 'geometryId': 'g1',
+        'material': {'intent': 'lit'}, 'instanceMatrices': <double>[...at(1), ...at(2)],
+        'instanceColours': <double>[1, 0.5, 0.25, 1, 1, 1],
+      }]},
+      'geometries': {'g1': {'attributes': {
+        'position': {'size': 3, 'values': <double>[0, 0, 0, 1, 0, 0, 0, 1, 0]},
+      }, 'indices': [0, 1, 2]}},
+    }, geometryCache: cache));
+    // a node that has not moved is baked into one buffer, so all its instances are one draw
+    final first = calls.single;
+    expect((((first['meshes'] as List).single as Map)['vertices'] as Float32List).length, 6 * RenderMesh.floatsPerVertex);
+    expect(placementsOf(first), isNull);
+
+    Future<void> move(int generation, List<double> matrices) => pipeline.draw(SceneFrame.fromJson({
+      ...fields, 'full': false, 'generation': generation, 'frame': frame, 'geometries': <String, Object>{},
+      'changes': [{'id': 1, 'instanceMatrices': matrices}],
+    }, geometryCache: cache));
+    // once it moves: one copy of the geometry, where it was authored, white; placed and tinted natively
+    await move(2, <double>[...at(3), ...at(4)]);
+    final mesh = (calls.last['meshes'] as List).single as Map;
+    expect((mesh['vertices'] as Float32List).length, 3 * RenderMesh.floatsPerVertex);
+    expect((mesh['vertices'] as Float32List)[6], 1);
+    final placed = placementsOf(calls.last)!['scene:1'] as Map;
+    expect(placed['world'], [...at(3), ...at(4)]);
+    expect((placed['normal'] as Float32List).length, 18);
+    expect(placed['mirrors'], [0, 0]);
+    expect(placed['tints'], [1, 0.5, 0.25, 1, 1, 1]);
+    // and from then on moving sends only where its instances are
+    await move(3, <double>[...at(5), ...at(6)]);
+    expect(calls.last['meshes'], isEmpty);
+    expect((placementsOf(calls.last)!['scene:1'] as Map)['world'], [...at(5), ...at(6)]);
+    await renderer.dispose();
+  });
+
   test('a neutral game frame drives native camera, lights, coast, cutaway and geometry', () async {
     const channel = MethodChannel('world.ai/scene-test');
     final calls = <MethodCall>[];
@@ -868,3 +1231,27 @@ Matcher closeToList(List<double> expected) => predicate<List<double>>(
           .every((difference) => difference < 0.00001),
   'is within 0.00001 of $expected',
 );
+
+/// The packed placements of one `applyScene` call, as a map of mesh name to its matrices, normal
+/// matrices, mirror flags and tints (and `mirrored` for a single placement); null when it sent none.
+Map<String, Map<String, Object>>? placementsOf(Map call) {
+  final ids = call['placementIds'] as List?;
+  if (ids == null) return null;
+  final counts = call['placementCounts'] as Int32List, data = call['placementData'] as Float32List;
+  const floats = NativeWorldRenderer.placementFloats;
+  final result = <String, Map<String, Object>>{};
+  var at = 0;
+  for (var i = 0; i < ids.length; i++) {
+    final n = counts[i];
+    final world = Float32List(n * 16), normal = Float32List(n * 9), mirrors = Float32List(n), tints = Float32List(n * 3);
+    for (var j = 0; j < n; j++, at += floats) {
+      world.setRange(j * 16, j * 16 + 16, data, at);
+      normal.setRange(j * 9, j * 9 + 9, data, at + 16);
+      mirrors[j] = data[at + 25];
+      tints.setRange(j * 3, j * 3 + 3, data, at + 26);
+    }
+    result[ids[i] as String] = {'world': world, 'normal': normal, 'mirrors': mirrors, 'tints': tints,
+      if (n == 1) 'mirrored': mirrors[0] == 1};
+  }
+  return result;
+}

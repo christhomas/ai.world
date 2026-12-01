@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:typed_data';
+import 'tv_playtest_timing.dart';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -71,12 +72,15 @@ final class NativeWorldRenderer {
   static Future<NativeWorldRenderer> create({
     required int width,
     required int height,
+    bool drawOnDemand = false,
     MethodChannel? channel,
   }) async {
     final bridge = channel ?? _defaultChannel;
     final id = await bridge.invokeMethod<int>('create', <String, int>{
       'width': width,
       'height': height,
+      if (tvPlaytestTiming) 'playtestTiming': 1,
+      if (drawOnDemand) 'drawOnDemand': 1,
     });
     if (id == null) {
       throw StateError('Native renderer did not return a texture id');
@@ -86,6 +90,11 @@ final class NativeWorldRenderer {
 
   Future<void> resize(int width, int height) =>
       _invoke('resize', <String, Object>{'width': width, 'height': height});
+
+  Future<bool> supportsCoast() async => await _channel.invokeMethod<bool>('supportsCoast') ?? true;
+
+  Future<bool> supportsMeshTransforms() async =>
+      await _channel.invokeMethod<bool>('supportsMeshTransforms') ?? false;
 
   Future<void> putMesh(RenderMesh mesh) => _invoke('putMesh', _meshMessage(mesh));
 
@@ -131,13 +140,53 @@ final class NativeWorldRenderer {
       required Float32List projection, required Float32List world, required int background,
       double? renderTimeMs, Map<String, dynamic>? fog, Map<String, dynamic>? coast,
       required List<Map<String, dynamic>> nodes, required CutawayState cutaway,
-      required List<RenderMesh> meshes, required List<String> removed, required List<String> meshIds}) =>
+      required List<RenderMesh> meshes, required List<String> removed, required List<String>? meshIds,
+      Map<String, Map<String, Object>> transforms = const {}, Map<String, double> opacities = const {}}) =>
     _invoke('applyScene', {
-      'generation': generation, 'full': full, 'meshIds': meshIds,
+      'generation': generation, 'full': full, 'meshIds': ?meshIds,
       'frame': _sceneMessage(projection: projection, world: world, background: background,
         renderTimeMs: renderTimeMs, fog: fog, coast: coast, nodes: nodes),
       'cutaway': cutaway.toMessage(), 'meshes': meshes.map(_meshMessage).toList(), 'removed': removed,
+      if (transforms.isNotEmpty) ..._packPlacements(transforms),
+      if (opacities.isNotEmpty) 'opacities': opacities,
     });
+
+  /// Every placement in a scene as one array the channel copies at once, rather than a map of
+  /// small typed lists it encodes, and the renderer decodes, one at a time: for each mesh its name
+  /// and how many placements it has, and for each placement its matrix (16), normal matrix (9),
+  /// whether it mirrors (1) and its tint (3).
+  static Map<String, Object> _packPlacements(Map<String, Map<String, Object>> transforms) {
+    var total = 0;
+    final counts = Int32List(transforms.length);
+    var at = 0;
+    for (final transform in transforms.values) {
+      final n = (transform['world'] as Float32List).length ~/ 16;
+      counts[at++] = n;
+      total += n;
+    }
+    final data = Float32List(total * placementFloats);
+    var offset = 0;
+    for (final transform in transforms.values) {
+      final world = transform['world'] as Float32List, normal = transform['normal'] as Float32List;
+      final mirrors = transform['mirrors'] as Float32List?, tints = transform['tints'] as Float32List?;
+      final n = world.length ~/ 16;
+      for (var i = 0; i < n; i++) {
+        data.setRange(offset, offset + 16, world, i * 16);
+        data.setRange(offset + 16, offset + 25, normal, i * 9);
+        data[offset + 25] = mirrors != null ? mirrors[i] : (transform['mirrored'] == true ? 1 : 0);
+        if (tints != null) {
+          data.setRange(offset + 26, offset + 29, tints, i * 3);
+        } else {
+          data[offset + 26] = 1; data[offset + 27] = 1; data[offset + 28] = 1;
+        }
+        offset += placementFloats;
+      }
+    }
+    return {'placementIds': transforms.keys.toList(), 'placementCounts': counts, 'placementData': data};
+  }
+
+  /// Floats per packed placement: matrix, normal matrix, mirror flag, tint.
+  static const placementFloats = 29;
 
   static Map<String, Object> _sceneMessage({
     required Float32List projection, required Float32List world, required int background,
@@ -203,8 +252,15 @@ final class NativeWorldRenderer {
 
 /// Sizes the native render target to physical pixels while leaving all HUD layout in Flutter.
 final class NativeWorldView extends StatefulWidget {
-  const NativeWorldView({super.key, required this.onCreated});
+  const NativeWorldView({
+    super.key,
+    required this.onCreated,
+    this.onError,
+    this.drawOnDemand = false,
+  });
   final FutureOr<void> Function(NativeWorldRenderer renderer) onCreated;
+  final ValueChanged<Object>? onError;
+  final bool drawOnDemand;
 
   @override
   State<NativeWorldView> createState() => _NativeWorldViewState();
@@ -257,6 +313,7 @@ final class _NativeWorldViewState extends State<NativeWorldView> {
           final renderer = await NativeWorldRenderer.create(
             width: width,
             height: height,
+            drawOnDemand: widget.drawOnDemand,
           );
           if (!mounted || _retired) {
             await renderer.dispose();
@@ -277,6 +334,10 @@ final class _NativeWorldViewState extends State<NativeWorldView> {
       }
     } catch (error, stack) {
       if (mounted && !_retired) {
+        if (widget.onError case final report?) {
+          report(error);
+          return;
+        }
         FlutterError.reportError(FlutterErrorDetails(
           exception: error,
           stack: stack,

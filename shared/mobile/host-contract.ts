@@ -14,7 +14,7 @@ export interface NormalizedInput {
 export type Request =
   | { type: 'start'; payload: { mode: 'local' | 'remote'; world: string } }
   | { type: 'load'; payload: { key: string } }
-  | { type: 'step'; payload: { tick: number; dtSeconds: number; renderTimeMs: number; input: NormalizedInput } }
+  | { type: 'step'; payload: { tick: number; dtSeconds: number; renderTimeMs: number; input: NormalizedInput; scene?: boolean } }
   | { type: 'action'; payload: { action: string; target: string | null; args: Json } }
   | { type: 'cancel'; payload: { requestId: string } }
   | { type: 'resync'; payload: { reason: string } }
@@ -93,7 +93,8 @@ export function validateRequest(value: unknown): HostRequest {
     case 'lifecycle': valid = exact(p, ['state', 'renderTimeMs']) && ['active', 'inactive', 'background'].includes(p.state as string) && finite(p.renderTimeMs) && p.renderTimeMs >= 0; break;
     case 'step': {
       const i = p.input;
-      valid = exact(p, ['tick', 'dtSeconds', 'renderTimeMs', 'input']) && integer(p.tick) && finite(p.dtSeconds) && p.dtSeconds > 0 && p.dtSeconds <= 0.1 && finite(p.renderTimeMs) && p.renderTimeMs >= 0 && record(i) && exact(i, ['move', 'look', 'held', 'actions', 'owner', 'busy']) && pair(i.move) && pair(i.look) && record(i.held) && exact(i.held, ['guard', 'run']) && typeof i.held.guard === 'boolean' && typeof i.held.run === 'boolean' && Array.isArray(i.actions) && i.actions.every(id) && new Set(i.actions).size === i.actions.length && ['WORLD', 'BOOK', 'TYPING'].includes(i.owner as string) && [null, 'reading', 'talking', 'framing', 'typing'].includes(i.busy as Busy);
+      const fields = ['tick', 'dtSeconds', 'renderTimeMs', 'input'];
+      valid = (exact(p, fields) || (typeof p.scene === 'boolean' && exact(p, [...fields, 'scene']))) && integer(p.tick) && finite(p.dtSeconds) && p.dtSeconds > 0 && p.dtSeconds <= 0.1 && finite(p.renderTimeMs) && p.renderTimeMs >= 0 && record(i) && exact(i, ['move', 'look', 'held', 'actions', 'owner', 'busy']) && pair(i.move) && pair(i.look) && record(i.held) && exact(i.held, ['guard', 'run']) && typeof i.held.guard === 'boolean' && typeof i.held.run === 'boolean' && Array.isArray(i.actions) && i.actions.every(id) && new Set(i.actions).size === i.actions.length && ['WORLD', 'BOOK', 'TYPING'].includes(i.owner as string) && [null, 'reading', 'talking', 'framing', 'typing'].includes(i.busy as Busy);
       break;
     }
   }

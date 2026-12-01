@@ -45,7 +45,7 @@ class LedgerShell extends StatefulWidget {
   const LedgerShell({super.key, required this.world, required this.controller, required this.pages,
     this.readings = '', this.clock = '', this.bearings = '', this.place = '', this.actionCard,
     this.typingBuilder, this.surface = SessionSurface.ready, this.message = '', this.onReconnect,
-    this.onWorldComposition, this.conversation, this.photo});
+    this.onWorldComposition, this.conversation, this.photo, this.tvMode = false});
   final Widget world;
   final LedgerController controller;
   final Map<String, LedgerPageBuilder> pages;
@@ -60,6 +60,7 @@ class LedgerShell extends StatefulWidget {
   final Widget? conversation;
   /// The app's shutter, in place of the HUD while the native world keeps drawing.
   final Widget? photo;
+  final bool tvMode;
   @override
   State<LedgerShell> createState() => _LedgerShellState();
 }
@@ -67,6 +68,7 @@ class LedgerShell extends StatefulWidget {
 class _LedgerShellState extends State<LedgerShell> with WidgetsBindingObserver {
   Rect? _composition;
   final FocusScopeNode _worldFocus = FocusScopeNode(debugLabel: 'WORLD');
+  final FocusScopeNode _talkFocus = FocusScopeNode(debugLabel: 'TALK');
   final FocusScopeNode _bookFocus = FocusScopeNode(debugLabel: 'BOOK');
   final FocusScopeNode _typingFocus = FocusScopeNode(debugLabel: 'TYPING');
   @override
@@ -79,9 +81,13 @@ class _LedgerShellState extends State<LedgerShell> with WidgetsBindingObserver {
   void _changed() {
     if (!mounted) return;
     setState(() {});
-    final owner = widget.controller.input.owner;
+    final input = widget.controller.input;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) (owner == InputOwner.world ? _worldFocus : owner == InputOwner.book ? _bookFocus : _typingFocus).requestFocus();
+      if (!mounted) return;
+      final scope = input.owner == InputOwner.world ? _worldFocus
+        : input.owner == InputOwner.typing ? _typingFocus
+        : widget.tvMode && input.busy == 'talking' ? _talkFocus : _bookFocus;
+      scope.requestFocus();
     });
   }
   @override
@@ -100,21 +106,21 @@ class _LedgerShellState extends State<LedgerShell> with WidgetsBindingObserver {
   void dispose() {
     widget.controller.removeListener(_changed); widget.controller.input.removeListener(_changed);
     WidgetsBinding.instance.removeObserver(this);
-    _worldFocus.dispose(); _bookFocus.dispose(); _typingFocus.dispose(); super.dispose();
+    _worldFocus.dispose(); _bookFocus.dispose(); _typingFocus.dispose(); _talkFocus.dispose(); super.dispose();
   }
 
   Widget _button(String label, VoidCallback callback, LedgerTokens t, {double height = 44, LedgerGlyph? glyph,
-      Color? colour, Color? fill}) =>
+      Color? colour, Color? fill, bool autofocus = false}) =>
     SizedBox(key: ValueKey('ledger-$label'), height: height, width: 44, child: Semantics(button: true, label: label, excludeSemantics: true, child: TextButton(
       style: TextButton.styleFrom(foregroundColor: colour ?? t.ink, backgroundColor: fill ?? t.surface, padding: EdgeInsets.zero,
         minimumSize: const Size(44, 44), shape: const RoundedRectangleBorder()),
-      onPressed: callback,
+      onPressed: callback, autofocus: autofocus,
       child: glyph != null ? LedgerIcon(glyph, color: colour ?? t.ink)
         : Text(label, maxLines: 1, overflow: TextOverflow.clip, style: t.numbers(9, colour ?? t.ink)))));
   Widget _tab(String name, LedgerController c, LedgerTokens t, {double height = 44}) {
     final open = c.route == name;
     return _button(name, () => c.open(name), t, height: height, glyph: ledgerTabGlyphs[name],
-      colour: open ? t.pageInk : t.ink, fill: open ? t.page : null);
+      colour: open ? t.pageInk : t.ink, fill: open ? t.page : null, autofocus: open && widget.tvMode);
   }
   /// A slab of stone in a reserved band: mono 11px, 1px tracking, on an opaque surface so small
   /// type never sits on the world alone.
@@ -153,7 +159,9 @@ class _LedgerShellState extends State<LedgerShell> with WidgetsBindingObserver {
               for (final name in widget.pages.keys.take(4)) _tab(name, c, t),
             ]))),
           if (widget.conversation != null && !showBook) Positioned(left: 136, right: 216, bottom: 40,
-            child: IgnorePointer(ignoring: parked && c.input.busy != 'talking', child: Align(alignment: Alignment.bottomCenter, child: widget.conversation!))),
+            child: IgnorePointer(ignoring: parked && c.input.busy != 'talking', child: Align(alignment: Alignment.bottomCenter, child: widget.tvMode
+              ? FocusScope(node: _talkFocus, autofocus: true, child: widget.conversation!)
+              : widget.conversation!))),
           if (widget.actionCard != null) Positioned(right: 0, bottom: 0, width: 208,
             child: IgnorePointer(ignoring: parked, child: ExcludeSemantics(excluding: parked, child: widget.actionCard!))),
           if (parked && !showBook && c.input.busy != 'talking') Positioned(left: 56, bottom: 64, child: _slab('CONTROLS PARKED', t)),

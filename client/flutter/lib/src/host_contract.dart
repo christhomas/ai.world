@@ -44,7 +44,8 @@ Map<String, dynamic> validateHostRequest(dynamic value) {
     case 'lifecycle': valid = exact(p, ['state', 'renderTimeMs']) && ['active', 'inactive', 'background'].contains(p['state']) && finite(p['renderTimeMs']) && p['renderTimeMs'] >= 0;
     case 'step':
       final i = p['input'];
-      valid = exact(p, ['tick', 'dtSeconds', 'renderTimeMs', 'input']) && integer(p['tick']) && finite(p['dtSeconds']) && p['dtSeconds'] > 0 && p['dtSeconds'] <= 0.1 && finite(p['renderTimeMs']) && p['renderTimeMs'] >= 0 && i is Map && exact(i, ['move', 'look', 'held', 'actions', 'owner', 'busy']) && pair(i['move']) && pair(i['look']) && i['held'] is Map && exact(i['held'] as Map, ['guard', 'run']) && i['held']['guard'] is bool && i['held']['run'] is bool && i['actions'] is List && (i['actions'] as List).every(text) && (i['actions'] as List).toSet().length == (i['actions'] as List).length && ['WORLD', 'BOOK', 'TYPING'].contains(i['owner']) && [null, 'reading', 'talking', 'framing', 'typing'].contains(i['busy']);
+      const fields = ['tick', 'dtSeconds', 'renderTimeMs', 'input'];
+      valid = (exact(p, fields) || (p['scene'] is bool && exact(p, [...fields, 'scene']))) && integer(p['tick']) && finite(p['dtSeconds']) && p['dtSeconds'] > 0 && p['dtSeconds'] <= 0.1 && finite(p['renderTimeMs']) && p['renderTimeMs'] >= 0 && i is Map && exact(i, ['move', 'look', 'held', 'actions', 'owner', 'busy']) && pair(i['move']) && pair(i['look']) && i['held'] is Map && exact(i['held'] as Map, ['guard', 'run']) && i['held']['guard'] is bool && i['held']['run'] is bool && i['actions'] is List && (i['actions'] as List).every(text) && (i['actions'] as List).toSet().length == (i['actions'] as List).length && ['WORLD', 'BOOK', 'TYPING'].contains(i['owner']) && [null, 'reading', 'talking', 'framing', 'typing'].contains(i['busy']);
     default: valid = false;
   }
   if (!valid) fail('invalid');

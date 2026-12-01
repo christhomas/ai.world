@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -73,6 +74,55 @@ void main() {
     expect(find.text('NEW GAME'), findsOneWidget);
     expect(find.byKey(const ValueKey('continue')), findsNothing);
     expect(tester.getSize(find.byKey(const ValueKey('new-game'))).height, greaterThanOrEqualTo(44));
+  });
+
+  testWidgets('TV Back cancels opening and exits from the title', (tester) async {
+    final root = await storage(tester);
+    const gamepad = MethodChannel('ai.world/gamepad');
+    const renderer = MethodChannel('world.ai/renderer');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final creation = Completer<int>();
+    final platformCalls = <String>[];
+    messenger.setMockMethodCallHandler(gamepad, (_) async => true);
+    messenger.setMockMethodCallHandler(renderer, (call) async => call.method == 'create' ? creation.future : null);
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async { platformCalls.add(call.method); return null; });
+    addTearDown(() {
+      for (final channel in [gamepad, renderer, SystemChannels.platform]) {
+        messenger.setMockMethodCallHandler(channel, null);
+      }
+    });
+
+    await title(tester, root);
+    await tester.tap(find.byKey(const ValueKey('new-game')));
+    await tester.pump();
+    expect(find.text('Opening the world…'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    expect(find.byKey(const ValueKey('new-game')), findsOneWidget);
+    expect(platformCalls, isNot(contains('SystemNavigator.pop')));
+
+    creation.complete(7);
+    await tester.pump();
+    expect(playing.value, isNull);
+    await tester.sendKeyEvent(LogicalKeyboardKey.goBack, physicalKey: PhysicalKeyboardKey.escape);
+    await tester.pump();
+    expect(platformCalls.where((call) => call == 'SystemNavigator.pop'), hasLength(1));
+  });
+
+  testWidgets('renderer startup failure returns to the title with its reason', (tester) async {
+    final root = await storage(tester);
+    const renderer = MethodChannel('world.ai/renderer');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(renderer, (_) async {
+      throw PlatformException(code: 'renderer', message: 'No compatible graphics configuration');
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(renderer, null));
+
+    await title(tester, root);
+    await tester.tap(find.byKey(const ValueKey('new-game')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('No compatible graphics configuration'), findsOneWidget);
+    expect(find.text('Opening the world…'), findsNothing);
   });
 
   testWidgets('a game left in its slot is offered to continue', (tester) async {

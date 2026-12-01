@@ -19,7 +19,7 @@ internal class SoundBridge(messenger: BinaryMessenger) {
     private val playing = mutableSetOf<AudioTrack>()
 
     init {
-        channel.setMethodCallHandler { call, result ->
+        channel.setMethodCallHandler { call, result -> PlatformTiming.time("sound.${call.method}") {
             when (call.method) {
                 "play" -> {
                     val pcm = call.argument<ByteArray>("pcm")
@@ -37,7 +37,7 @@ internal class SoundBridge(messenger: BinaryMessenger) {
                 }
                 else -> result.notImplemented()
             }
-        }
+        } }
     }
 
     private fun play(pcm: ByteArray, rate: Int) {

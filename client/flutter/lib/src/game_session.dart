@@ -13,6 +13,7 @@ import 'native_world_renderer.dart';
 import 'network/world_socket_link.dart';
 import 'scene_frame.dart';
 import 'state_engine.dart';
+import 'tv_playtest_timing.dart';
 import 'storage/checkpoint_store.dart';
 
 /// Which game: the world it is played in and the slot it is kept in.
@@ -52,11 +53,11 @@ class GameSlot {
 typedef ParcelSocketFactory = ParcelSocket Function(Uri url,
     {required void Function() onOpen, required void Function(Object parcel) onMessage, required void Function(String why) onClose});
 
-/// The app's own socket. Only a debug build may reach a world without TLS, and then only on this
-/// machine or the local network; a release build speaks `wss` or nothing.
+/// Debug builds can reach local worlds. A TV profile playtest can also use its loopback tunnel.
 ParcelSocket nativeParcelSocket(Uri url,
     {required void Function() onOpen, required void Function(Object parcel) onMessage, required void Function(String why) onClose}) =>
-  NativeWorldSocketLink(config: WorldSocketConfig(endpoint: url, allowInsecureDevelopment: kDebugMode),
+  NativeWorldSocketLink(config: WorldSocketConfig(endpoint: url, allowInsecureDevelopment: kDebugMode ||
+      (kProfileMode && const bool.fromEnvironment('TV_SHARED_PLAYTEST') && url.host == '127.0.0.1')),
     onOpen: onOpen, onMessage: onMessage, onClose: onClose, onStatus: (_) {});
 
 /// Nothing held: the input the session sends when nobody is touching anything.
@@ -102,6 +103,16 @@ class GameSession {
   final SceneGeometryCache _geometry = SceneGeometryCache();
   Future<void> _sceneDrawing = Future<void>.value();
   bool _resyncingScene = false;
+  bool _drawingMap = false;
+  bool _drewScene = false;
+  /// Scenes asked for and not yet drawn. A hosted scene is fetched across the link while the one
+  /// before it is resolved and drawn here, so the next is already on its way when the TV is ready
+  /// for it; deltas are applied in order, so no more than one waits behind the one being drawn.
+  int _scenesOutstanding = 0;
+  static const _scenesAhead = 2;
+  final _sceneRate = Stopwatch();
+  final _parseTiming = tvPlaytestTiming ? TvPlaytestTiming('scene') : null;
+  int _scenesDrawn = 0;
   /// What the game last said: the HUD, the conversation, the hero, who owns the input.
   final ValueNotifier<Map<String, dynamic>> presentation = ValueNotifier(const {});
   /// A failure the player should be told about, such as a save that could not be written.
@@ -141,7 +152,8 @@ class GameSession {
   /// Open the slot's game: continue it if it was kept, start it if not.
   static Future<GameSession> open(GameSlot slot, {required Directory root, required Size viewport,
       FlutterFramePipeline? pipeline, MethodChannel? channel, AssetBundle? assets,
-      ParcelSocketFactory sockets = nativeParcelSocket, SoundOutput? sound, DescribeWorld? describe}) async {
+      ParcelSocketFactory sockets = nativeParcelSocket, SoundOutput? sound, DescribeWorld? describe,
+      bool deferMapPicture = false, String? remoteUrl, String? remoteToken}) async {
     // a named world is asked about every time, as the page asks on every visit: it may have been
     // authored since, and what it was authored with is what the ground is grown from
     Map<String, dynamic>? invite;
@@ -162,6 +174,7 @@ class GameSession {
     // how long the engine took to come up and the world to open, in the device's log: on a slow
     // emulator the two have been minutes apart from one run to the next, and which it was matters
     final opening = Stopwatch()..start();
+    final coast = remoteUrl != null && pipeline != null ? await pipeline.renderer.supportsCoast() : true;
     final engine = await StateEngine.openGame('game:${slot.slot}', {
       'seed': slot.seed, 'kind': slot.kind, 'slot': slot.slot, 'name': slot.name,
       'viewport': {'width': viewport.width, 'height': viewport.height},
@@ -169,8 +182,11 @@ class GameSession {
       'world': records,
       'server': ?slot.server,
       'invite': ?invite,
-    }, channel: channel, assets: assets);
+      if (deferMapPicture) 'deferMapPicture': true,
+      if (!coast) 'coast': false,
+    }, channel: channel, assets: assets, remoteUrl: remoteUrl, remoteToken: remoteToken);
     final session = GameSession._(slot, engine, saves, world, records, pipeline, sockets, sound ?? NativeSound());
+    if (deferMapPicture) session._sinceScene = session.sceneEvery - 1;
     final created = opening.elapsedMilliseconds;
     debugPrint('GAME_OPENING engine=${created}ms');
     try {
@@ -208,6 +224,18 @@ class GameSession {
     _take(await engine.request('action', {'action': action, 'target': target, 'args': args}));
   }
 
+  Future<void> drawMap() async {
+    if (mapPicture != null || _drawingMap || _closing || _closed) return;
+    _drawingMap = true;
+    try {
+      await act('mapPicture');
+    } catch (error) {
+      if (!_closing && !_closed) trouble.value = 'Could not draw the map: $error';
+    } finally {
+      _drawingMap = false;
+    }
+  }
+
   /// The app has gone to the background, or come back.
   Future<void> lifecycle(bool active) async {
     if (_closed) return;
@@ -232,7 +260,8 @@ class GameSession {
 
   /// One step of `dt` seconds with what the controls hold, and the frame it drew when one is due.
   Future<Map<String, dynamic>> step(double dt) async {
-    if (++_sinceScene >= sceneEvery) {
+    final hosted = engine.isHosted;
+    if (!hosted && ++_sinceScene >= sceneEvery) {
       _sinceScene = 0;
       _take(await engine.request('resync', {'reason': 'scene'}));
     }
@@ -241,7 +270,20 @@ class GameSession {
     final input = _input;
     // a one-shot action is sent once, however many frames the finger stays down
     if ((input['actions'] as List?)?.isNotEmpty ?? false) _input = {..._input, 'actions': <String>[]};
-    return _take(await engine.request('step', {'tick': _tick, 'dtSeconds': dt, 'renderTimeMs': _time, 'input': input}));
+    final askScene = hosted && _scenesOutstanding < _scenesAhead;
+    if (askScene) _scenesOutstanding++;
+    final Map<String, dynamic> reply;
+    try {
+      reply = await engine.request('step', {'tick': _tick, 'dtSeconds': dt, 'renderTimeMs': _time, 'input': input,
+        if (askScene) 'scene': true});
+    } catch (_) {
+      if (askScene) _scenesOutstanding--;
+      rethrow;
+    }
+    final scene = (((reply['payload'] as Map?)?['state'] as Map?)?['models'] as Map?)?['scene'];
+    // a step asked for a scene and got none: nothing is coming to draw
+    if (askScene && (scene is! Map || _pipeline == null || _closing)) _scenesOutstanding--;
+    return _take(reply);
   }
 
   Map<String, dynamic> _take(Map<String, dynamic> reply) {
@@ -300,7 +342,9 @@ class GameSession {
     final scene = models['scene'];
     if (scene is Map && _pipeline != null && !_closing) {
       final packet = Map<String, dynamic>.from(scene);
-      _sceneDrawing = _sceneDrawing.then((_) => _drawScene(packet));
+      _sceneDrawing = _sceneDrawing.then((_) => _drawScene(packet)).whenComplete(() {
+        if (_scenesOutstanding > 0) _scenesOutstanding--;
+      });
     }
     presentation.value = state;
     return state;
@@ -309,8 +353,25 @@ class GameSession {
   Future<void> _drawScene(Map<String, dynamic> packet) async {
     if (_closing || _closed) return;
     try {
+      final timing = _parseTiming;
+      final began = timing?.now;
       final frame = SceneFrame.fromJson(packet, geometryCache: _geometry);
+      if (timing != null) timing.record('resolve', timing.now - began!);
       await _pipeline!.draw(frame);
+      if (!_drewScene) {
+        _drewScene = true;
+        debugPrint('GAME_FIRST_SCENE tick=$_tick');
+      }
+      if (engine.isHosted && !kReleaseMode) {
+        _sceneRate.start();
+        _scenesDrawn++;
+        final ms = _sceneRate.elapsedMilliseconds;
+        if (ms >= 5000) {
+          debugPrint('GAME_SCENE_RATE scenes=$_scenesDrawn interval=${ms}ms tick=$_tick');
+          _sceneRate.reset();
+          _scenesDrawn = 0;
+        }
+      }
       if (frame.full) _resyncingScene = false;
     } catch (error) {
       if (_closing || _closed) return;

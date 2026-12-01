@@ -12,8 +12,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/android-release.yml'
-      - 'client/flutter/android/app/build.gradle.kts'
-      - 'client/flutter/android/app/proguard-rules.pro'
+      - 'client/flutter/android/**'
 
 permissions:
   contents: write

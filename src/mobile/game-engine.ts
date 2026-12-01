@@ -3,6 +3,7 @@ import {
   HOST_CONTRACT_VERSION, RequestGate, parkedInput, type HostResult, type Json, type NormalizedInput,
 } from '../../shared/mobile/host-contract';
 import { composeGame, type GameHandle } from '../game/compose';
+import type { WorldLinkFactory } from '../game/portable-online';
 import { PLAYER_ACTION_KEYS, type PlayerAction } from '../game/player-actions';
 import { headlessGame, type HeadlessGame } from '../platform/headless-game';
 import { savedInMemory } from '../save/memory';
@@ -11,7 +12,7 @@ import { joinNamed } from './named-world';
 import type { WorldInvite } from '../../server/protocol';
 import type { WorldKind } from '../world/countries';
 import type { Vault } from '../../server/vault';
-import { ScenePackets, plainArrays } from './scene-packet';
+import { ScenePackets, plainArrays, type PackArray, type PackInstanceMatrices } from './scene-packet';
 import { Portraits } from './portraits';
 import { ParcelLink } from './parcel-link';
 import { MapModels } from './map-model';
@@ -42,6 +43,10 @@ export interface EngineOptions {
   invite?: WorldInvite;
   /** Installed apps own a second native context; bare hosts may still run jobs on the step clock. */
   jobs?: 'host';
+  /** The client requests the country picture when its map opens. */
+  deferMapPicture?: boolean;
+  /** A legacy renderer uses flat water and needs no coast samples. */
+  coast?: boolean;
 }
 
 function optionsFrom(text: string): EngineOptions {
@@ -51,6 +56,8 @@ function optionsFrom(text: string): EngineOptions {
     || typeof value.slot !== 'string' || !value.slot || !value.viewport || !positive(value.viewport.width) || !positive(value.viewport.height)
     || (value.name !== undefined && typeof value.name !== 'string')
     || (value.jobs !== undefined && value.jobs !== 'host')
+    || (value.deferMapPicture !== undefined && typeof value.deferMapPicture !== 'boolean')
+    || (value.coast !== undefined && typeof value.coast !== 'boolean')
     || (value.server !== undefined && (typeof value.server !== 'string' || !/^wss?:\/\/[^\s]+$/.test(value.server)))
     || (value.world !== undefined && (typeof value.world !== 'object' || value.world === null
       || Object.values(value.world).some((text) => typeof text !== 'string')))
@@ -137,11 +144,13 @@ const json = (value: unknown): Json => JSON.parse(JSON.stringify(value, plainArr
  *   everything it was sent;
  * - `dispose` saves nothing more and lets everything go.
  */
-export function create(session: string, optionsText: string): { request(text: string): string; deliverJobs(text: string): void } {
+export function create(session: string, optionsText: string, worldLink?: WorldLinkFactory,
+  packInstances?: PackInstanceMatrices, packArray?: PackArray):
+    { request(text: string): string; deliverJobs(text: string): void } {
   const options = optionsFrom(optionsText);
   const gate = new RequestGate(session);
   const store = savedInMemory();
-  const packets = new ScenePackets();
+  const packets = new ScenePackets(undefined, undefined, packInstances, packArray);
   const portraits = new Portraits();
   const parcels = new ParcelLink();
   const world = new KeptWorld(options.world);
@@ -268,10 +277,10 @@ export function create(session: string, optionsText: string): { request(text: st
           if (host || request.payload.mode !== (options.server ? 'remote' : 'local') || request.payload.world !== options.slot) {
             throw new Error('This engine opens one game, in the slot and the world it was created for');
           }
-          host = headlessGame({ viewport: options.viewport, clock: engineClock, now: () => engineClock.now(),
+          host = headlessGame({ viewport: options.viewport, coast: options.coast, clock: engineClock, now: () => engineClock.now(),
             random: Math.random, name: options.name, vault: world,
             jobs: jobs ?? undefined,
-            server: options.server ? { url: options.server, link: parcels.connect } : undefined });
+            server: options.server ? { url: options.server, link: worldLink ?? parcels.connect } : undefined });
           game = composeGame({ store, slotKey: options.slot, seed: options.seed, world: options.kind,
             saved: options.invite ? joinNamed(options.invite, options.saved) : options.saved,
             worldName: options.invite?.name }, host.platform);
@@ -294,23 +303,35 @@ export function create(session: string, optionsText: string): { request(text: st
             const ms = p.dtSeconds * 1000;
             // the world and the jobs first, so what they answered is there for the frame to draw
             engineClock.advanceTo(engineClock.now() + ms);
-            const capturing = wantScene;
+            const capturing = wantScene || p.scene === true;
             if (capturing) host.recording.captureNext();
             host.frame(ms);
             wantScene = false;
             const frame = capturing ? host.recording.last : null;
-            const shown = presentation(frame ? json(packets.packet(frame)) : null);
-            // the map's picture, once, with the first step: drawn from the terrain, it is the one
-            // model too big to send twice
-            if (!mapDrawn) { mapDrawn = true; shown.models.mapPicture = json(host.mapPicture()); }
+            // the packet is serialised once, by the reply below, in this same call: copying it through
+            // JSON first only doubled the most expensive part of a step on the TV host
+            const packet = frame ? packets.packet(options.coast === false ? { ...frame, coast: null } : frame) : null;
+            const shown = presentation(packet as unknown as Json | null);
+            if (!options.deferMapPicture && !mapDrawn) {
+              shown.models.mapPicture = json(host.mapPicture());
+              mapDrawn = true;
+            }
             return reply({ state: shown });
           }
           case 'action': {
             const { action, target } = request.payload;
-            if (action === 'choose') {
+            if (action === 'mapPicture') {
+              const picture = json(host.mapPicture());
+              mapDrawn = true;
+              const shown = presentation(null);
+              shown.models.mapPicture = picture;
+              return reply({ state: shown });
+            } else if (action === 'choose') {
               const row = Number(target);
               if (!Number.isSafeInteger(row) || !host.conversation.isOpen) throw new Error('Nothing to choose from');
               host.conversation.choose(row);
+            } else if (action === 'dismissDialogue') {
+              if (host.conversation.isOpen) host.conversation.close();
             } else if (action === 'nudge') {
               // `row:dir`, the − or + on a row that carries a number
               const [row, dir] = String(target).split(':').map(Number);

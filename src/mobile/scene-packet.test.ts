@@ -67,6 +67,37 @@ describe('node changes on the local scene channel', () => {
     expect(wire(packets, frame([actor])).changes).toEqual([]);
   });
 
+  it('keeps exact Float32 transforms in negotiated full scenes and deltas', () => {
+    const pack = (matrices: Float32Array) => 'f32le:' +
+      Buffer.from(matrices.buffer, matrices.byteOffset, matrices.byteLength).toString('base64');
+    const packets = new ScenePackets(undefined, undefined, pack);
+    const matrices = new Float32Array([...identity, ...identity]).subarray(16);
+    const actor = mesh(1, { kind: 'instances', instanceMatrices: matrices });
+    expect(wire(packets, frame([actor])).frame.nodes[0].instanceMatrices).toBe(pack(matrices));
+    matrices[12] = 3.125;
+    const moved = wire(packets, frame([actor]));
+    expect(moved.changes).toEqual([{ id: 1, instanceMatrices: pack(matrices) }]);
+    expect(wire(packets, frame([actor])).changes).toEqual([]);
+    expect(wire(new ScenePackets(), frame([actor])).frame.nodes[0].instanceMatrices).toEqual(Array.from(matrices));
+  });
+
+  it('packs negotiated geometry once and sends it as JSON numbers otherwise', () => {
+    const names = { Float32Array: 'f32le', Uint16Array: 'u16le', Uint32Array: 'u32le' } as const;
+    const pack = (values: Float32Array | Uint16Array | Uint32Array) => names[values.constructor.name as keyof typeof names] + ':' +
+      Buffer.from(values.buffer, values.byteOffset, values.byteLength).toString('base64');
+    const indices = new Uint16Array([0, 1, 2]);
+    const shape = mesh(1, { indices });
+    const packets = new ScenePackets(undefined, undefined, undefined, pack);
+    const first = wire(packets, frame([shape]));
+    const [geometry] = Object.values(first.geometries) as Array<{ attributes: { position: { size: number; values: unknown } }; indices: unknown }>;
+    expect(geometry.attributes.position).toEqual({ size: 3, values: pack(positions) });
+    expect(geometry.indices).toBe(pack(indices));
+    expect(wire(packets, frame([shape])).geometries).toEqual({});
+    const plain = Object.values(wire(new ScenePackets(), frame([shape])).geometries)[0] as typeof geometry;
+    expect(plain.attributes.position.values).toEqual(Array.from(positions));
+    expect(plain.indices).toEqual([0, 1, 2]);
+  });
+
   it('keeps parents and expanded parts stable through insertion, removal and reordering', () => {
     const packets = new ScenePackets();
     const parent = mesh(10, { kind: 'group' }), child = mesh(11, { parent: 0 });
