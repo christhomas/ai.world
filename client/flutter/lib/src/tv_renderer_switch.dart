@@ -24,7 +24,7 @@ class TvRendererSwitch extends StatefulWidget {
   /// Where the last choice is kept; the app's private storage when null.
   final Future<Directory> Function()? storageRoot;
 
-  static const chord = {LogicalKeyboardKey.gameButtonThumbLeft, LogicalKeyboardKey.gameButtonThumbRight};
+  static final chord = {LogicalKeyboardKey.gameButtonThumbLeft, LogicalKeyboardKey.gameButtonThumbRight};
 
   @override
   State<TvRendererSwitch> createState() => _TvRendererSwitchState();
