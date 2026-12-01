@@ -21,8 +21,10 @@ final class SceneGeometryCache {
   /// A native reset or rejected submission makes every following delta unsafe.
   void invalidate() { _needsResync = true; }
 
+  /// [build] gets the frame, every node in draw order and, for a delta, the keys of the nodes this
+  /// packet added or changed; null when everything must be looked at again.
   T resolve<T>(Map<String, dynamic> json,
-      T Function(Map<String, dynamic> frame, List<Map<String, dynamic>> nodes) build) {
+      T Function(Map<String, dynamic> frame, List<Map<String, dynamic>> nodes, Set<String>? touched) build) {
     final versioned = json.containsKey('version') || json.containsKey('generation') || _generation != null;
     try {
       final frame = json['frame'] is Map ? Map<String, dynamic>.from(json['frame'] as Map) : json;
@@ -55,6 +57,7 @@ final class SceneGeometryCache {
       var records = <String, Map<String, dynamic>>{};
       var order = <String>[];
       List<Map<String, dynamic>> nodes;
+      Set<String>? delta;
       if (versioned) {
         records = full ? {} : Map.of(_nodes);
         final touched = <String>{};
@@ -86,6 +89,7 @@ final class SceneGeometryCache {
           }
           records[key] = {...records[key]!, ..._unpackInstances(change)};
         }
+        if (!full) delta = touched;
         order = json['order'] == null ? List.of(_order) : (json['order'] as List).cast<String>().toList();
         if (order.length != records.length || order.toSet().length != order.length || order.any((key) => !records.containsKey(key))) {
           throw const SceneResyncRequired('Scene order does not match its nodes');
@@ -114,7 +118,7 @@ final class SceneGeometryCache {
           _geometry(Map<String, dynamic>.from(raw as Map), geometries, released)).toList();
       }
       // Parsing the globals is part of the transaction too.
-      final result = build(frame, nodes);
+      final result = build(frame, nodes, delta);
       for (final id in released) { geometries.remove(id); }
       _geometries = geometries;
       if (versioned) {

@@ -205,6 +205,59 @@ void main() {
     await renderer.dispose();
   });
 
+  test('a hosted delta looks again only at the nodes it changed', () async {
+    const channel = MethodChannel('world.ai/scene-delta');
+    final calls = <Map>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'create') return 73;
+      if (call.method == 'applyScene') calls.add(call.arguments as Map);
+      return null;
+    });
+    final renderer = await NativeWorldRenderer.create(width: 1280, height: 720, channel: channel);
+    final pipeline = FlutterFramePipeline(renderer, retainTransforms: true);
+    final cache = SceneGeometryCache();
+    const identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    List<double> at(double x) => [...identity]..[12] = x;
+    final frame = {
+      'camera': {'orthographic': true, 'projection': identity, 'world': identity},
+      'nodes': <Object>[],
+    };
+    final fields = {'version': 1, 'removed': <String>[], 'released': <String>[]};
+    Map<String, Object> node(int id, String geometry) => {
+      'id': id, 'parent': null, 'kind': 'mesh', 'visible': true, 'world': at(id.toDouble()), 'geometryId': geometry,
+      'material': {'intent': 'lit'},
+    };
+    final first = SceneFrame.fromJson({
+      ...fields, 'full': true, 'generation': 1, 'order': ['1', '2'], 'changes': <Object>[],
+      'frame': {...frame, 'nodes': [node(1, 'g1'), node(2, 'g2')]},
+      'geometries': {for (final g in ['g1', 'g2']) g: {'attributes': {
+        'position': {'size': 3, 'values': <double>[0, 0, 0, 1, 0, 0, 0, 1, 0]},
+      }, 'indices': [0, 1, 2]}},
+    }, geometryCache: cache);
+    expect(first.touched, isNull);
+    await pipeline.draw(first);
+    expect((calls.single['meshes'] as List).length, 2);
+
+    Map<String, dynamic> delta(int generation, Map<String, Object> change) => {
+      ...fields, 'full': false, 'generation': generation, 'frame': frame, 'geometries': <String, Object>{},
+      'changes': [change],
+    };
+    final moved = SceneFrame.fromJson(delta(2, {'id': 1, 'world': at(5)}), geometryCache: cache);
+    expect(moved.touched, {'1'});
+    await pipeline.draw(moved);
+    expect(calls.last['meshes'], isEmpty);
+    expect(calls.last['meshIds'], ['scene:1', 'scene:2']);
+    expect((calls.last['transforms'] as Map).keys, ['scene:1']);
+    expect(calls.last['removed'], isEmpty);
+
+    // the node left alone last time is still looked at when a later delta changes it
+    await pipeline.draw(SceneFrame.fromJson(delta(3, {'id': 2, 'visible': false}), geometryCache: cache));
+    expect(calls.last['meshIds'], ['scene:1']);
+    expect(calls.last['removed'], ['scene:2']);
+    await renderer.dispose();
+  });
+
   test('hosted GLES2 moves instances by their matrices without rebuilding their buffers', () async {
     const channel = MethodChannel('world.ai/retained-instances');
     final calls = <Map>[];

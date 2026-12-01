@@ -16,7 +16,7 @@ final class SceneFrame {
     Map<String, dynamic> json, {
     SceneGeometryCache? geometryCache,
   }) {
-    return (geometryCache ?? SceneGeometryCache()).resolve(json, (packet, nodes) {
+    return (geometryCache ?? SceneGeometryCache()).resolve(json, (packet, nodes, touched) {
       final time = packet['renderTimeMs'];
       if (time != null && (time is! num || !time.isFinite || time < 0)) {
         throw const FormatException('Scene animation time must be finite nonnegative milliseconds');
@@ -42,6 +42,7 @@ final class SceneFrame {
             ? null
             : Map<String, dynamic>.from(packet['fog'] as Map),
         nodes: nodes,
+        touched: touched,
       );
     });
   }
@@ -57,6 +58,7 @@ final class SceneFrame {
     required this.season,
     required this.fog,
     required this.nodes,
+    this.touched,
   });
 
   final int? generation;
@@ -71,6 +73,10 @@ final class SceneFrame {
   final SeasonTint? season;
   final Map<String, dynamic>? fog;
   final List<Map<String, dynamic>> nodes;
+
+  /// For a delta, the keys (`id` or `id.part`) of the nodes it added or changed; every other node is
+  /// as the previous frame left it. Null for a full scene or an unversioned frame.
+  final Set<String>? touched;
 }
 
 /// The frame's season: `FrameDescription.season` in src/core/scene.ts.
@@ -127,6 +133,7 @@ final class FlutterFramePipeline {
   final Set<String> _mounted = <String>{};
   final Map<String, Object> _fingerprints = <String, Object>{};
   Map<String, Object?> _worldMatrices = {};
+  Object? _season;
   static const _identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
   final _timing = tvPlaytestTiming ? TvPlaytestTiming('submit') : null;
 
@@ -170,7 +177,23 @@ final class FlutterFramePipeline {
     final next = <String>{};
     var baking = 0;
     final reasons = timing == null ? null : <String, int>{};
+    // A delta names the few nodes it changed. Every other mounted mesh keeps its state as it was,
+    // rather than rebuilding and comparing the state of every node in the scene each packet. A
+    // season changes what every seasoned mesh bakes, so it looks at them all again.
+    final seasonState = frame.season?.toJson();
+    final touched = frame.full || _needsFull || !_sameMeshValue(_season, seasonState) ? null : frame.touched;
     for (final node in frame.nodes) {
+      if (touched != null) {
+        final id = _meshId(node);
+        if (!touched.contains(id.substring(6))) {
+          if (_mounted.contains(id)) {
+            next.add(id);
+            fingerprints[id] = _fingerprints[id]!;
+            if (_worldMatrices.containsKey(id)) worldMatrices[id] = _worldMatrices[id];
+          }
+          continue;
+        }
+      }
       if (node['visible'] == false) continue;
       final kind = node['kind'];
       if (kind == 'group' ||
@@ -298,6 +321,7 @@ final class FlutterFramePipeline {
       for (final old in removed) { await renderer.removeMesh(old); }
     }
     _needsFull = false;
+    _season = seasonState;
     _worldMatrices = worldMatrices;
     _fingerprints
       ..clear()
