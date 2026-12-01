@@ -41,7 +41,8 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
     private var previousArrivalNs = 0L
 
     // Access units wait here until the decoder offers an input buffer.
-    private val waiting = ArrayDeque<Pair<ByteArray, Long>>()
+    private class Pending(val bytes: ByteArray, val ptsUs: Long, val accepted: () -> Unit)
+    private val waiting = ArrayDeque<Pending>()
     private val inputs = ArrayDeque<Int>()
 
     // Presentation clock: the capture timestamp plus an offset, placed on the display's refreshes.
@@ -57,6 +58,9 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
     private val arrivals = LongArray(64)
     private val arrivalPts = LongArray(64)
     private var arrivalAt = 0
+    private val queued = LongArray(64)
+    private val queuedPts = LongArray(64)
+    private var queuedAt = 0
     private var previousRenderNs = 0L
     private var started = 0L
     private var rendered = 0
@@ -66,6 +70,7 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
     private val arrivalGaps = ArrayList<Long>()
     private val renderGaps = ArrayList<Long>()
     private val decodeTimes = ArrayList<Long>()
+    private val waitTimes = ArrayList<Long>()
     private val displayDelays = ArrayList<Long>()
 
     private val vsync = object : Choreographer.FrameCallback {
@@ -100,7 +105,9 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
             handler.post {
                 try {
                     val response = when (call.method) {
-                        "frame" -> { enqueue(requireNotNull(bytes)); null }
+                        // Reply once the decoder has taken the frame, so the host's frame window
+                        // counts frames the TV has accepted rather than frames sitting in a queue.
+                        "frame" -> { enqueue(requireNotNull(bytes)) { main.post { result.success(null) } }; return@post }
                         "close" -> { closeDecoder(); main.post(::removeView); null }
                         else -> throw IllegalArgumentException("Unknown video operation")
                     }
@@ -219,7 +226,7 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         return codec
     }
 
-    private fun enqueue(bytes: ByteArray) {
+    private fun enqueue(bytes: ByteArray, accepted: () -> Unit) {
         val size = bytes.size - timestampBytes
         check(size in 1..1024 * 1024)
         val now = System.nanoTime()
@@ -231,29 +238,33 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         }
         previousArrivalNs = now
         previousPtsUs = ptsUs
-        val codec = decoder ?: configure(bytes) ?: return
+        val codec = decoder ?: configure(bytes) ?: return accepted()
         if (waiting.size >= 30) {
             // Half a second the decoder has not taken: start again from the next keyframe.
             Log.w("AIWorldVideo", "Decoder stalled, waiting for the next keyframe")
             resetDecoder()
-            return
+            return accepted()
         }
         arrivals[arrivalAt] = now
         arrivalPts[arrivalAt] = ptsUs
         arrivalAt = (arrivalAt + 1) % arrivals.size
-        waiting.addLast(bytes to ptsUs)
+        waiting.addLast(Pending(bytes, ptsUs, accepted))
         feed(codec)
     }
 
     private fun feed(codec: MediaCodec) {
         while (waiting.isNotEmpty() && inputs.isNotEmpty()) {
-            val (bytes, ptsUs) = waiting.removeFirst()
+            val frame = waiting.removeFirst()
             val index = inputs.removeFirst()
-            val size = bytes.size - timestampBytes
+            val size = frame.bytes.size - timestampBytes
             val input = checkNotNull(codec.getInputBuffer(index))
             input.clear()
-            input.put(bytes, timestampBytes, size)
-            codec.queueInputBuffer(index, 0, size, ptsUs, 0)
+            input.put(frame.bytes, timestampBytes, size)
+            queued[queuedAt] = System.nanoTime()
+            queuedPts[queuedAt] = frame.ptsUs
+            queuedAt = (queuedAt + 1) % queued.size
+            codec.queueInputBuffer(index, 0, size, frame.ptsUs, 0)
+            frame.accepted()
         }
     }
 
@@ -263,7 +274,8 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
             return
         }
         val now = System.nanoTime()
-        arrivalOf(info.presentationTimeUs)?.let { decodeTimes.add(now - it) }
+        arrivalOf(info.presentationTimeUs)?.let { waitTimes.add(now - it) }
+        for (i in queued.indices) if (queuedPts[i] == info.presentationTimeUs && queued[i] != 0L) decodeTimes.add(now - queued[i])
         if (timestampBytes == 0) {
             codec.releaseOutputBuffer(index, true)
             return
@@ -329,7 +341,7 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
                 "refresh=${refreshNs / 1000}us offset=${(offsetNs.coerceAtLeast(0) / 1000)}us")
             Log.i("AIWorldVideo", "VIDEO_CADENCE ms p50/p95/p99/max " +
                 "source=${gaps(sourceGaps)} arrival=${gaps(arrivalGaps)} render=${gaps(renderGaps)} " +
-                "decode=${gaps(decodeTimes)} arrival_to_display=${gaps(displayDelays)} late=$lateFrames dropped=$droppedFrames")
+                "decode=${gaps(decodeTimes)} arrival_to_decoded=${gaps(waitTimes)} arrival_to_display=${gaps(displayDelays)} late=$lateFrames dropped=$droppedFrames")
             started = now
             rendered = 0
             lateFrames = 0
@@ -358,6 +370,7 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         val codec = decoder
         decoder = null
         if (codec != null) runCatching { codec.release() }
+        for (frame in waiting) frame.accepted()
         waiting.clear()
         inputs.clear()
         offsetNs = Long.MIN_VALUE
@@ -375,6 +388,8 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         arrivalGaps.clear()
         renderGaps.clear()
         decodeTimes.clear()
+        waitTimes.clear()
+        queued.fill(0L)
         displayDelays.clear()
     }
 
