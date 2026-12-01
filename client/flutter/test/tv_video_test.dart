@@ -1,0 +1,71 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:ai_world_flutter/src/tv_video.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  testWidgets('a video renderer flipped away mid-connect leaves the next one\'s decoder open', (tester) async {
+    final calls = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('world.ai/video'), (call) async {
+      calls.add(call.method);
+      return call.method == 'frame' ? false : null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('world.ai/video'), null));
+
+    // The first connection hangs until released, as a slow link would; the second streams.
+    final release = Completer<void>();
+    final streams = <WebSocket>[];
+    late HttpServer server;
+    await tester.runAsync(() async {
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      var connections = 0;
+      server.listen((request) async {
+        if (connections++ == 0) {
+          await release.future;
+          request.response.statusCode = HttpStatus.serviceUnavailable;
+          await request.response.close();
+          return;
+        }
+        final socket = await WebSocketTransformer.upgrade(request);
+        streams.add(socket);
+        socket.add(jsonEncode({'width': 64, 'height': 36, 'fps': 60, 'timestamps': true, 'frameWindow': 10}));
+        socket.listen((_) {});
+      });
+    });
+    final address = 'ws://127.0.0.1:${server.port}/video';
+
+    Future<void> wait() => tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 300)));
+    Future<void> settle(bool Function() done) => tester.runAsync(() async {
+      for (var i = 0; i < 100 && !done(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+    });
+
+    await tester.pumpWidget(MaterialApp(home: TvVideo(key: const ValueKey('first'), address: address, token: 't')));
+    await wait();
+    // Flip away and back: the first renderer is disposed while its connection is still pending.
+    await tester.pumpWidget(const MaterialApp(home: SizedBox()));
+    await tester.pumpWidget(MaterialApp(home: TvVideo(key: const ValueKey('second'), address: address, token: 't')));
+    await settle(() => calls.contains('open'));
+    expect(calls, ['open']);
+
+    release.complete();
+    await wait();
+    await tester.pump();
+    expect(calls, ['open'], reason: 'only the renderer that opened the decoder may close it');
+
+    await tester.pumpWidget(const SizedBox());
+    await settle(() => calls.contains('close'));
+    expect(calls, ['open', 'close']);
+    await tester.runAsync(() async {
+      for (final socket in streams) {
+        await socket.close();
+      }
+      await server.close(force: true);
+    });
+  });
+}

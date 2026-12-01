@@ -130,38 +130,55 @@ async function streamFrames({ data: { readable, options } }) {
     postMessage({ error: error.message });
     return;
   }
+  // A closed socket ends the session even while no frame arrives (a frozen page draws none).
+  socket.onclose = () => reader.cancel().catch(() => {});
   const config = { codec: 'avc1.4200' + level, width, height, framerate: fps, bitrate,
     avc: { format: 'annexb' }, latencyMode: 'realtime' };
   const hardware = { ...config, hardwareAcceleration: 'prefer-hardware' };
-  const { supported } = await VideoEncoder.isConfigSupported(hardware);
+  let supported = false;
+  try {
+    ({ supported } = await VideoEncoder.isConfigSupported(hardware));
+  } catch {
+    // The software configuration is tried below.
+  }
   let sent = 0, acknowledged = 0;
   const skipped = { encoder: 0, socket: 0, window: 0 };
   let keyWanted = false;
   socket.onmessage = ({ data }) => { if (data === 'key') keyWanted = true; else acknowledged = Number(data); };
   // Optional per-frame timings: when the tab handed the frame over, when encoding started and ended.
   const pending = new Map(), timings = [];
-  const encoder = new VideoEncoder({
-    output(chunk) {
-      if (socket.readyState !== WebSocket.OPEN) return;
-      const bytes = new Uint8Array(8 + chunk.byteLength);
-      new DataView(bytes.buffer).setBigUint64(0, BigInt(chunk.timestamp));
-      chunk.copyTo(bytes.subarray(8));
-      socket.send(bytes);
-      sent++;
-      if (!stats) return;
-      const begun = pending.get(chunk.timestamp);
-      pending.delete(chunk.timestamp);
-      if (begun) {
-        const now = performance.now();
-        timings.push([chunk.timestamp, +(begun.encode - begun.read).toFixed(2), +(now - begun.encode).toFixed(2),
-          begun.capture === undefined ? null : +(now - begun.capture).toFixed(2), chunk.byteLength, chunk.type === 'key' ? 1 : 0,
-          +begun.read.toFixed(2), +now.toFixed(2)]);
-      }
-      if (timings.length >= 30) socket.send(JSON.stringify({ frames: timings.splice(0), skipped }));
-    },
-    error(error) { console.error(error.message); socket.close(); },
-  });
-  encoder.configure(supported ? hardware : config);
+  let encoder;
+  try {
+    encoder = new VideoEncoder({
+      output(chunk) {
+        if (socket.readyState !== WebSocket.OPEN) return;
+        const bytes = new Uint8Array(8 + chunk.byteLength);
+        new DataView(bytes.buffer).setBigUint64(0, BigInt(chunk.timestamp));
+        chunk.copyTo(bytes.subarray(8));
+        socket.send(bytes);
+        sent++;
+        if (!stats) return;
+        const begun = pending.get(chunk.timestamp);
+        pending.delete(chunk.timestamp);
+        if (begun) {
+          const now = performance.now();
+          timings.push([chunk.timestamp, +(begun.encode - begun.read).toFixed(2), +(now - begun.encode).toFixed(2),
+            begun.capture === undefined ? null : +(now - begun.capture).toFixed(2), chunk.byteLength, chunk.type === 'key' ? 1 : 0,
+            +begun.read.toFixed(2), +now.toFixed(2)]);
+        }
+        if (timings.length >= 30) socket.send(JSON.stringify({ frames: timings.splice(0), skipped }));
+      },
+      error(error) { console.error(error.message); socket.close(); },
+    });
+    encoder.configure(supported ? hardware : config);
+  } catch (error) {
+    // Report the failure, or startCapture would wait for a start message that never comes.
+    reader.cancel().catch(() => {});
+    if (encoder && encoder.state !== 'closed') encoder.close();
+    socket.close();
+    postMessage({ error: `Video encoder could not start: ${error.message}` });
+    return;
+  }
   postMessage({ started: true, hardware: supported });
   let lastKey = -Infinity;
   try {
@@ -202,13 +219,20 @@ function openGame() {
   return game;
 }
 
+// A failed pause only costs drawing nobody sees. A failed resume would stream a frozen page, so it fails the start.
 async function pauseGame(paused) {
-  await cdp?.send('Page.setWebLifecycleState', { state: paused ? 'frozen' : 'active' })
-    .catch((error) => console.error(`Could not ${paused ? 'pause' : 'resume'} the offscreen game: ${error.message}`));
+  if (!cdp && paused) return;
+  try {
+    if (!cdp) throw new Error('the game page is closed');
+    await cdp.send('Page.setWebLifecycleState', { state: paused ? 'frozen' : 'active' });
+  } catch (error) {
+    if (!paused) throw new Error(`Could not resume the offscreen game: ${error.message}`);
+    console.error(`Could not pause the offscreen game: ${error.message}`);
+  }
 }
 
 async function launchGame() {
-  browser = await chromium.launch({
+  const launched = await chromium.launch({
     headless: true,
     ignoreDefaultArgs: ['--disable-dev-shm-usage'],
     ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
@@ -224,8 +248,24 @@ async function launchGame() {
       '--allow-http-screen-capture', '--enable-usermedia-screen-capturing',
       '--auto-select-tab-capture-source-by-title=AI World'],
   });
-  browser.on('disconnected', () => { game = undefined; page = undefined; cdp = undefined; });
-  page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
+  browser = launched;
+  // Only this browser's exit clears the game; a browser from a failed earlier attempt must not.
+  launched.on('disconnected', () => {
+    if (browser !== launched) return;
+    browser = game = page = cdp = undefined;
+  });
+  try {
+    await loadGame(launched);
+  } catch (error) {
+    // A failed attempt frees its Chromium, or every retry would leave one holding the GPU.
+    await launched.close().catch(() => {});
+    throw error;
+  }
+  console.log('The offscreen game is drawing');
+}
+
+async function loadGame(launched) {
+  page = await launched.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
   // Keep shadows at a smaller map size so moving the camera has room to meet the stream cadence.
   await page.addInitScript((level) => localStorage.setItem('ai.world/quality', level), quality);
   page.on('console', (m) => console.log('[page]', m.type(), m.text().slice(0, 300)));
@@ -245,7 +285,6 @@ async function launchGame() {
   // cost about a fifth of the 1080p frame rate on the Ryzen.
   await page.addStyleTag({ content: '#gameContainer canvas { filter: saturate(1.18) contrast(1.06); }' });
   cdp = await page.context().newCDPSession(page);
-  console.log('The offscreen game is drawing');
 }
 
 async function startCapture() {
