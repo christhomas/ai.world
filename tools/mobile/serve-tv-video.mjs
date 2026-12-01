@@ -214,7 +214,9 @@ async function startCapture() {
     await page.waitForFunction(() => document.querySelector('#gameContainer canvas') && document.querySelector('#loading').style.display === 'none',
       null, { timeout: 65_000 });
   }
-  await page.addStyleTag({ content: 'html { filter: saturate(1.18) contrast(1.06); }' });
+  // Grade only the game's canvas: filtering the whole page adds a full-frame compositing pass that
+  // cost about a fifth of the 1080p frame rate on the Ryzen.
+  await page.addStyleTag({ content: '#gameContainer canvas { filter: saturate(1.18) contrast(1.06); }' });
   console.log('The offscreen game is drawing');
   const cdp = await page.context().newCDPSession(page);
   const endpoint = `ws://127.0.0.1:${port}${producerPath}`;
