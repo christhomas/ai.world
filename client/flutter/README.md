@@ -37,10 +37,14 @@ For hardware video playtests, run `node tools/mobile/serve-tv-video.mjs` on the 
 render device available to Chromium. Set `TV_GAME_TOKEN` privately and set
 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` if using a custom browser. The stream listens on loopback port 8794.
 Forward that port for development and set `TV_VIDEO_HOST` to `ws://127.0.0.1:8794/video` in the APK's
-private build configuration. This build streams a 960×540 demo world with its HUD. It uses a fresh
+private build configuration. This build streams a 1280×720 demo world with its HUD. It uses a fresh
 browser session for each connection. Audio and the app's saved games are outside this playtest path.
 Run `node tools/mobile/measure-tv-video.mjs` against the service with the same token to drive the
-game offscreen and check the decoded frame rate against 30 FPS.
+game offscreen and check the decoded frame rate against 30 FPS. It also reports the host's encode
+time, frame interval jitter and latency from tab capture to the socket. Set `TV_VIDEO_HEIGHT=1080`
+on the service to stream 1080p instead of 720p. `TV_VIDEO_TEST_PATTERN=1` streams a moving test
+pattern instead of the game, and `TV_VIDEO_SOFTWARE_GL=1` draws with SwiftShader when the render
+device is unavailable. Both are for measurement only.
 
 A build configured with both `TV_GAME_HOST` and `TV_VIDEO_HOST` carries both renderers: the TV
 drawing the world itself, and the Ryzen's video of it. Click both thumbsticks together to flip

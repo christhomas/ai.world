@@ -9,12 +9,40 @@ import { chromium } from 'playwright';
 import { WebSocket, WebSocketServer } from 'ws';
 
 const { build, preview } = await import(createRequire(import.meta.url).resolve('vite'));
-const width = 1280, height = 720;
+const height = Number(process.env.TV_VIDEO_HEIGHT ?? '720');
+if (height !== 720 && height !== 1080) throw new Error('TV_VIDEO_HEIGHT must be 720 or 1080');
+const width = height === 1080 ? 1920 : 1280;
 const fps = Number(process.env.TV_VIDEO_FPS ?? '60');
 if (fps !== 30 && fps !== 60) throw new Error('TV_VIDEO_FPS must be 30 or 60');
 const quality = process.env.TV_VIDEO_QUALITY ?? 'medium';
-const bitrate = fps === 60 ? 6_000_000 : 4_000_000;
-const level = fps === 60 ? '20' : '1f';
+const bitrate = (fps === 60 ? 6_000_000 : 4_000_000) * (height === 1080 ? 1.5 : 1);
+// H.264 levels: 3.1 (720p30), 3.2 (720p60), 4.0 (1080p30), 4.2 (1080p60).
+const level = height === 1080 ? (fps === 60 ? '2a' : '28') : (fps === 60 ? '20' : '1f');
+const testPattern = process.env.TV_VIDEO_TEST_PATTERN === '1';
+const patternPage = `<!doctype html><title>AI World</title><style>html,body{margin:0;overflow:hidden;background:#000}</style>
+<canvas></canvas><script>
+const canvas = document.querySelector('canvas'), context = canvas.getContext('2d');
+canvas.width = innerWidth; canvas.height = innerHeight;
+const noise = context.createImageData(256, 256);
+for (let i = 0; i < noise.data.length; i++) noise.data[i] = (i % 4 === 3) ? 255 : Math.random() * 255;
+function draw(now) {
+  const w = canvas.width, h = canvas.height, shift = now / 4 % w;
+  const sky = context.createLinearGradient(0, 0, w, h);
+  sky.addColorStop(0, 'hsl(' + (now / 40 % 360) + ',60%,45%)'); sky.addColorStop(1, '#123');
+  context.fillStyle = sky; context.fillRect(0, 0, w, h);
+  for (let x = -256; x < w; x += 256) context.putImageData(noise, Math.round(x + shift % 256), h - 256);
+  for (let i = 0; i < 24; i++) {
+    context.fillStyle = 'hsl(' + i * 15 + ',80%,55%)';
+    context.fillRect((i * 97 + now / (3 + i % 5)) % w, (i * 53 + Math.sin(now / 500 + i) * 120 + h / 3) % (h - 300), 64, 64);
+  }
+  context.fillStyle = '#fff'; context.font = '48px sans-serif'; context.fillText(Math.round(now), 40, 80);
+  // Hold the main thread for about as long as the game's own script does each frame.
+  const until = performance.now() + 8;
+  while (performance.now() < until);
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script>`;
 const token = process.env.TV_GAME_TOKEN;
 if (!token) throw new Error('TV_GAME_TOKEN is required');
 const producerPath = `/capture/${randomUUID()}`;
@@ -28,6 +56,8 @@ const app = await preview({ ...pageConfig, preview: { host: '127.0.0.1', port: p
 let browser;
 let viewer = null;
 let timed = false;
+let stats = false;
+const wire = [];
 let frameWindow = 0;
 let sentFrames = 0;
 let acknowledgedFrames = 0;
@@ -80,35 +110,121 @@ function setInput(socket, update, inputId) {
   }).catch(() => socket.close(1011));
 }
 
+// Runs in a page worker so the game's own frame work cannot delay reading, encoding or sending frames.
+// It receives the captured tab's frame stream and the stream settings.
+async function streamFrames({ data: { readable, options } }) {
+  const { endpoint, fps, bitrate, level, frameWindow, stats, width, height } = options;
+  const reader = readable.getReader();
+  const socket = new WebSocket(endpoint);
+  try {
+    await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = () => reject(Error('Video socket failed')); });
+  } catch (error) {
+    reader.cancel();
+    postMessage({ error: error.message });
+    return;
+  }
+  const config = { codec: 'avc1.4200' + level, width, height, framerate: fps, bitrate,
+    avc: { format: 'annexb' }, latencyMode: 'realtime' };
+  const hardware = { ...config, hardwareAcceleration: 'prefer-hardware' };
+  const { supported } = await VideoEncoder.isConfigSupported(hardware);
+  let sent = 0, acknowledged = 0;
+  const skipped = { encoder: 0, socket: 0, window: 0 };
+  socket.onmessage = ({ data }) => { acknowledged = Number(data); };
+  // Optional per-frame timings: when the tab handed the frame over, when encoding started and ended.
+  const pending = new Map(), timings = [];
+  const encoder = new VideoEncoder({
+    output(chunk) {
+      if (socket.readyState !== WebSocket.OPEN) return;
+      const bytes = new Uint8Array(8 + chunk.byteLength);
+      new DataView(bytes.buffer).setBigUint64(0, BigInt(chunk.timestamp));
+      chunk.copyTo(bytes.subarray(8));
+      socket.send(bytes);
+      sent++;
+      if (!stats) return;
+      const begun = pending.get(chunk.timestamp);
+      pending.delete(chunk.timestamp);
+      if (begun) {
+        const now = performance.now();
+        timings.push([chunk.timestamp, +(begun.encode - begun.read).toFixed(2), +(now - begun.encode).toFixed(2),
+          begun.capture === undefined ? null : +(now - begun.capture).toFixed(2), chunk.byteLength, chunk.type === 'key' ? 1 : 0,
+          +begun.read.toFixed(2), +now.toFixed(2)]);
+      }
+      if (timings.length >= 30) socket.send(JSON.stringify({ frames: timings.splice(0), skipped }));
+    },
+    error(error) { console.error(error.message); socket.close(); },
+  });
+  encoder.configure(supported ? hardware : config);
+  postMessage({ started: true, hardware: supported });
+  let lastKey = -Infinity;
+  try {
+    while (socket.readyState === WebSocket.OPEN) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const read = performance.now();
+      const queued = encoder.encodeQueueSize;
+      const skip = queued >= 3 ? 'encoder' : socket.bufferedAmount >= 524288 ? 'socket'
+        : frameWindow && sent - acknowledged + queued >= frameWindow ? 'window' : undefined;
+      if (!skip) {
+        const keyFrame = value.timestamp - lastKey >= 1_000_000;
+        if (keyFrame) lastKey = value.timestamp;
+        if (stats) pending.set(value.timestamp, { read, encode: performance.now(), capture: value.metadata?.().captureTime });
+        encoder.encode(value, { keyFrame });
+      } else skipped[skip]++;
+      value.close();
+    }
+  } catch {
+    // The capture ended or the socket closed; either way this session is over.
+  } finally {
+    reader.cancel().catch(() => {});
+    if (encoder.state !== 'closed') encoder.close();
+    socket.close();
+    postMessage({ error: 'Video capture stopped' });
+  }
+}
+
 async function startCapture() {
   browser = await chromium.launch({
     headless: true,
     ignoreDefaultArgs: ['--disable-dev-shm-usage'],
     ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
       ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : { channel: 'chromium' }),
-    args: ['--use-gl=angle', '--use-angle=vulkan',
-      '--enable-features=Vulkan,AcceleratedVideoEncoder,AcceleratedVideoEncodeLinux,DefaultANGLEVulkan,VulkanFromANGLE',
-      '--disable-vulkan-surface',
-      '--disable-software-rasterizer', '--enable-gpu', '--disable-gpu-sandbox', '--ozone-platform=headless',
+    // Measurement hosts without the render device can draw with SwiftShader instead.
+    args: [...(process.env.TV_VIDEO_SOFTWARE_GL === '1'
+      ? ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader']
+      : ['--use-gl=angle', '--use-angle=vulkan',
+        '--enable-features=Vulkan,AcceleratedVideoEncoder,AcceleratedVideoEncodeLinux,DefaultANGLEVulkan,VulkanFromANGLE',
+        '--disable-vulkan-surface', '--disable-software-rasterizer']),
+      // The routed pattern page has no server address, so Chrome would treat the loopback socket as a local-network request.
+      ...(testPattern ? ['--disable-features=LocalNetworkAccessChecks'] : []), '--enable-gpu', '--disable-gpu-sandbox', '--ozone-platform=headless',
       '--allow-http-screen-capture', '--enable-usermedia-screen-capturing',
       '--auto-select-tab-capture-source-by-title=AI World'],
   });
   page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
   // Keep shadows at a smaller map size so moving the camera has room to meet the stream cadence.
   await page.addInitScript((level) => localStorage.setItem('ai.world/quality', level), quality);
+  page.on('console', (m) => console.log('[page]', m.type(), m.text().slice(0, 300)));
   page.on('pageerror', (error) => console.error(`Offscreen game: ${error.message}`));
-  await page.goto(`http://127.0.0.1:${pagePort}/?world=road&seed=3`, {
-    waitUntil: 'domcontentloaded', timeout: 65_000,
-  });
-  await page.waitForFunction(() => document.querySelector('#gameContainer canvas') && document.querySelector('#loading').style.display === 'none',
-    null, { timeout: 65_000 });
-  await page.addStyleTag({ content: 'html { filter: saturate(1.18) contrast(1.06); }' });
+  if (testPattern) {
+    // A moving 2D pattern measures capture, encoding and sending at full rate without the game's GPU load.
+    await page.route(`http://127.0.0.1:${pagePort}/pattern`, (route) => route.fulfill({ contentType: 'text/html', body: patternPage }));
+    await page.goto(`http://127.0.0.1:${pagePort}/pattern`);
+  } else {
+    await page.goto(`http://127.0.0.1:${pagePort}/?world=road&seed=3`, {
+      waitUntil: 'domcontentloaded', timeout: 65_000,
+    });
+    await page.waitForFunction(() => document.querySelector('#gameContainer canvas') && document.querySelector('#loading').style.display === 'none',
+      null, { timeout: 65_000 });
+  }
+  // Grade only the game's canvas: filtering the whole page adds a full-frame compositing pass that
+  // cost about a fifth of the 1080p frame rate on the Ryzen.
+  await page.addStyleTag({ content: '#gameContainer canvas { filter: saturate(1.18) contrast(1.06); }' });
   console.log('The offscreen game is drawing');
   const cdp = await page.context().newCDPSession(page);
   const endpoint = `ws://127.0.0.1:${port}${producerPath}`;
   const reply = await cdp.send('Runtime.evaluate', {
     awaitPromise: true, userGesture: true, returnByValue: true,
-    expression: `(async ({endpoint, fps, bitrate, level, frameWindow}) => {
+    expression: `(async (options) => {
+      const {fps} = options;
       const capture = await navigator.mediaDevices.getDisplayMedia({preferCurrentTab:true, audio:false,
         video:{displaySurface:'browser',width:innerWidth,height:innerHeight,frameRate:{ideal:fps,max:fps}}});
       const track = capture.getVideoTracks()[0];
@@ -116,49 +232,26 @@ async function startCapture() {
         track.stop();
         throw Error('Only the game tab can be captured');
       }
-      const socket = new WebSocket(endpoint);
-      await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
-      const reader = new MediaStreamTrackProcessor({track}).readable.getReader();
-      const config = {codec:'avc1.4200' + level,width:innerWidth,height:innerHeight,framerate:fps,bitrate,
-        avc:{format:'annexb'},latencyMode:'realtime'};
-      const hardware = {...config, hardwareAcceleration:'prefer-hardware'};
-      const {supported} = await VideoEncoder.isConfigSupported(hardware);
-      let sent = 0, acknowledged = 0;
-      socket.onmessage = ({data}) => { acknowledged = Number(data); };
-      const encoder = new VideoEncoder({output(chunk){
-        if (socket.readyState !== WebSocket.OPEN) return;
-        const bytes = new Uint8Array(8 + chunk.byteLength);
-        new DataView(bytes.buffer).setBigUint64(0, BigInt(chunk.timestamp));
-        chunk.copyTo(bytes.subarray(8));
-        socket.send(bytes);
-        sent++;
-      }, error(error){console.error(error.message);socket.close();}});
-      encoder.configure(supported ? hardware : config);
-      let lastKey = -Infinity;
-      (async () => {
-        try {
-          while (socket.readyState === WebSocket.OPEN) {
-            const {value,done} = await reader.read();
-            if (done) break;
-            const queued = encoder.encodeQueueSize;
-            if (queued < 3 && socket.bufferedAmount < 524288 &&
-                (!frameWindow || sent - acknowledged + queued < frameWindow)) {
-              const keyFrame = value.timestamp - lastKey >= 1_000_000;
-              if (keyFrame) lastKey = value.timestamp;
-              encoder.encode(value,{keyFrame});
-            }
-            value.close();
-          }
-        } finally {
-          track.stop();
-          if (encoder.state !== 'closed') encoder.close();
-          socket.close();
-        }
-      })().catch(() => socket.close());
-      return {hardware: supported, capture: track.getSettings()};
-    })(${JSON.stringify({ endpoint, fps, bitrate, level, frameWindow })})`,
+      const readable = new MediaStreamTrackProcessor({track}).readable;
+      const source = URL.createObjectURL(new Blob(['onmessage = ' + ${JSON.stringify(streamFrames.toString())}],
+        {type: 'text/javascript'}));
+      const worker = new Worker(source);
+      URL.revokeObjectURL(source);
+      const started = new Promise((resolve, reject) => {
+        worker.onmessage = ({data}) => {
+          if (data.started) resolve(data);
+          else { track.stop(); worker.terminate(); reject(Error(data.error ?? 'Video capture stopped')); }
+        };
+        worker.onerror = (event) => { track.stop(); reject(Error(event.message)); };
+      });
+      worker.postMessage({readable, options: {...options, width: innerWidth, height: innerHeight}}, [readable]);
+      const {hardware} = await started;
+      return {hardware, capture: track.getSettings()};
+    })(${JSON.stringify({ endpoint, fps, bitrate, level, frameWindow, stats })})`,
   });
-  if (!reply.result.value) throw new Error('Offscreen tab capture did not start');
+  if (reply.exceptionDetails || !reply.result.value) {
+    throw new Error(`Offscreen tab capture did not start: ${reply.exceptionDetails?.exception?.description ?? 'no result'}`);
+  }
   const { hardware, capture } = reply.result.value;
   console.log(`Capture ${capture.width}x${capture.height} at up to ${capture.frameRate} fps, hardware encoder ${hardware ? 'available' : 'unavailable'}`);
 }
@@ -168,7 +261,13 @@ listener.on('connection', (socket, request) => {
     producer = socket;
     viewer.send(JSON.stringify({ width, height, fps, timestamps: timed, frameWindow }));
     socket.on('message', (bytes, binary) => {
-      if (!binary || viewer?.readyState !== WebSocket.OPEN) return;
+      if (viewer?.readyState !== WebSocket.OPEN) return;
+      if (!binary) {
+        if (stats) viewer.send(`{"videoStats":${bytes.toString()},"wire":${JSON.stringify(wire.splice(0))}}`);
+        return;
+      }
+      // Chrome stamps captured frames with the system's monotonic clock in microseconds, as Node's hrtime does.
+      if (stats) wire.push(Number(process.hrtime.bigint() / 1000n - bytes.readBigUInt64BE(0)) / 1000);
       if (viewer.bufferedAmount > 1_048_576) { viewer.close(1011, 'Video fell behind'); return; }
       sentFrames++;
       viewer.send(timed ? bytes : bytes.subarray(8), { binary: true });
@@ -178,6 +277,8 @@ listener.on('connection', (socket, request) => {
     viewer = socket;
     const protocol = request.headers['x-ai-world-video-timestamps'];
     timed = protocol === '1' || protocol === '2';
+    stats = request.headers['x-ai-world-video-stats'] === '1';
+    wire.length = 0;
     // The TCP socket can accept seconds of video while the TV is stalled. Count frames
     // accepted by its decoder so the producer can skip new captures before encoding them.
     frameWindow = protocol === '2' ? Math.ceil(fps / 6) : 0;
