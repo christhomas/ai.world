@@ -15,10 +15,13 @@ const width = height === 1080 ? 1920 : 1280;
 const fps = Number(process.env.TV_VIDEO_FPS ?? '60');
 if (fps !== 30 && fps !== 60) throw new Error('TV_VIDEO_FPS must be 30 or 60');
 const quality = process.env.TV_VIDEO_QUALITY ?? 'medium';
-const bitrate = Number(process.env.TV_VIDEO_BITRATE ?? (fps === 60 ? 6_000_000 : 4_000_000) * (height === 1080 ? 1.5 : 1));
+// The development link to the TV (ADB over an SSH tunnel) saturates near 6 Mbit/s: at that rate the
+// stream queued, frames were skipped and controller replies took up to half a second. 3 Mbit/s kept
+// 720p60 steady on the real TV.
+const bitrate = Number(process.env.TV_VIDEO_BITRATE ?? (fps === 60 ? 3_000_000 : 2_000_000) * (height === 1080 ? 1.5 : 1));
 if (!Number.isInteger(bitrate) || bitrate < 500_000 || bitrate > 20_000_000) throw new Error('TV_VIDEO_BITRATE must be 500000 through 20000000');
 // A key frame is several times a normal frame's size; on a slow link each one arrives late.
-const keyInterval = Number(process.env.TV_VIDEO_KEY_SECONDS ?? '1');
+const keyInterval = Number(process.env.TV_VIDEO_KEY_SECONDS ?? '4');
 if (!(keyInterval >= 0.5 && keyInterval <= 10)) throw new Error('TV_VIDEO_KEY_SECONDS must be 0.5 through 10');
 // H.264 levels: 3.1 (720p30), 3.2 (720p60), 4.0 (1080p30), 4.2 (1080p60).
 const level = height === 1080 ? (fps === 60 ? '2a' : '28') : (fps === 60 ? '20' : '1f');

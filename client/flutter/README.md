@@ -46,7 +46,7 @@ time, frame interval jitter and latency from tab capture to the socket. Set `TV_
 on the service to stream 1080p instead of 720p. `TV_VIDEO_TEST_PATTERN=1` streams a moving test
 pattern instead of the game, and `TV_VIDEO_SOFTWARE_GL=1` draws with SwiftShader when the render
 device is unavailable. Both are for measurement only. `TV_VIDEO_BITRATE` (bits per second) and
-`TV_VIDEO_KEY_SECONDS` (the key frame interval, default 1) tune the stream for a slower link; a
+`TV_VIDEO_KEY_SECONDS` (the key frame interval, default 4) tune the stream for a slower link; a
 viewer can also send `{"keyFrame":true}` to ask for a key frame at once.
 
 A build configured with both `TV_GAME_HOST` and `TV_VIDEO_HOST` carries both renderers: the TV
