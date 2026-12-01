@@ -105,7 +105,11 @@ class GameSession {
   bool _resyncingScene = false;
   bool _drawingMap = false;
   bool _drewScene = false;
-  bool _scenePending = false;
+  /// Scenes asked for and not yet drawn. A hosted scene is fetched across the link while the one
+  /// before it is resolved and drawn here, so the next is already on its way when the TV is ready
+  /// for it; deltas are applied in order, so no more than one waits behind the one being drawn.
+  int _scenesOutstanding = 0;
+  static const _scenesAhead = 2;
   final _sceneRate = Stopwatch();
   final _parseTiming = tvPlaytestTiming ? TvPlaytestTiming('scene') : null;
   int _scenesDrawn = 0;
@@ -266,8 +270,20 @@ class GameSession {
     final input = _input;
     // a one-shot action is sent once, however many frames the finger stays down
     if ((input['actions'] as List?)?.isNotEmpty ?? false) _input = {..._input, 'actions': <String>[]};
-    return _take(await engine.request('step', {'tick': _tick, 'dtSeconds': dt, 'renderTimeMs': _time, 'input': input,
-      if (hosted && !_scenePending) 'scene': true}));
+    final askScene = hosted && _scenesOutstanding < _scenesAhead;
+    if (askScene) _scenesOutstanding++;
+    final Map<String, dynamic> reply;
+    try {
+      reply = await engine.request('step', {'tick': _tick, 'dtSeconds': dt, 'renderTimeMs': _time, 'input': input,
+        if (askScene) 'scene': true});
+    } catch (_) {
+      if (askScene) _scenesOutstanding--;
+      rethrow;
+    }
+    final scene = (((reply['payload'] as Map?)?['state'] as Map?)?['models'] as Map?)?['scene'];
+    // a step asked for a scene and got none: nothing is coming to draw
+    if (askScene && (scene is! Map || _pipeline == null || _closing)) _scenesOutstanding--;
+    return _take(reply);
   }
 
   Map<String, dynamic> _take(Map<String, dynamic> reply) {
@@ -326,8 +342,9 @@ class GameSession {
     final scene = models['scene'];
     if (scene is Map && _pipeline != null && !_closing) {
       final packet = Map<String, dynamic>.from(scene);
-      _scenePending = true;
-      _sceneDrawing = _sceneDrawing.then((_) => _drawScene(packet)).whenComplete(() => _scenePending = false);
+      _sceneDrawing = _sceneDrawing.then((_) => _drawScene(packet)).whenComplete(() {
+        if (_scenesOutstanding > 0) _scenesOutstanding--;
+      });
     }
     presentation.value = state;
     return state;
