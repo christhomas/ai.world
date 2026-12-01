@@ -16,7 +16,7 @@ final class SceneFrame {
     Map<String, dynamic> json, {
     SceneGeometryCache? geometryCache,
   }) {
-    return (geometryCache ?? SceneGeometryCache()).resolve(json, (packet, nodes, touched) {
+    return (geometryCache ?? SceneGeometryCache()).resolve(json, (packet, nodes, touched, places) {
       final time = packet['renderTimeMs'];
       if (time != null && (time is! num || !time.isFinite || time < 0)) {
         throw const FormatException('Scene animation time must be finite nonnegative milliseconds');
@@ -43,6 +43,7 @@ final class SceneFrame {
             : Map<String, dynamic>.from(packet['fog'] as Map),
         nodes: nodes,
         touched: touched,
+        places: places,
       );
     });
   }
@@ -59,6 +60,7 @@ final class SceneFrame {
     required this.fog,
     required this.nodes,
     this.touched,
+    this.places,
   });
 
   final int? generation;
@@ -77,6 +79,9 @@ final class SceneFrame {
   /// For a delta, the keys (`id` or `id.part`) of the nodes it added or changed; every other node is
   /// as the previous frame left it. Null for a full scene or an unversioned frame.
   final Set<String>? touched;
+
+  /// For a delta that only changed nodes in place, each node key's index in [nodes]; otherwise null.
+  final Map<String, int>? places;
 }
 
 /// The frame's season: `FrameDescription.season` in src/core/scene.ts.
@@ -181,11 +186,7 @@ final class FlutterFramePipeline {
     }
     final uploads = <RenderMesh>[];
     final transforms = <String, Map<String, Object>>{};
-    final worldMatrices = <String, Object?>{};
-    final opacities = <String, double>{};
     final opacityChanges = <String, double>{};
-    final fingerprints = <String, Object>{};
-    final next = <String>{};
     var baking = 0;
     final reasons = timing == null ? null : <String, int>{};
     // A delta names the few nodes it changed. Every other mounted mesh keeps its state as it was,
@@ -193,8 +194,29 @@ final class FlutterFramePipeline {
     // season changes what every seasoned mesh bakes, so it looks at them all again.
     final seasonState = frame.season?.toJson();
     final touched = frame.full || _needsFull || !_sameMeshValue(_season, seasonState) ? null : frame.touched;
-    for (final node in frame.nodes) {
-      if (touched != null) {
+    // When the delta changed nodes in place and none of them comes or goes from the meshes mounted,
+    // the order and every other mesh stand as they were: only the changed nodes are visited, and
+    // their state is written straight into what is kept, rather than every node's copied anew.
+    final places = frame.places;
+    var inPlace = touched != null && places != null;
+    if (inPlace) {
+      for (final key in touched) {
+        final at = places[key];
+        if (at == null) { inPlace = false; break; }
+        final node = frame.nodes[at];
+        final kind = node['kind'];
+        final drawn = node['visible'] != false && (kind == 'mesh' || kind == 'instances' || kind == 'points') &&
+            (kind != 'instances' || (node['instanceMatrices'] as List?)?.isNotEmpty == true);
+        if (drawn != _mounted.contains(_meshId(node))) { inPlace = false; break; }
+      }
+    }
+    final worldMatrices = inPlace ? _worldMatrices : <String, Object?>{};
+    final opacities = inPlace ? _opacities : <String, double>{};
+    final fingerprints = inPlace ? _fingerprints : <String, Object>{};
+    final next = inPlace ? _mounted : <String>{};
+    final visit = inPlace ? [for (final key in touched!) frame.nodes[places![key]!]] : frame.nodes;
+    for (final node in visit) {
+      if (touched != null && !inPlace) {
         final id = _meshId(node);
         if (!touched.contains(id.substring(6))) {
           if (_mounted.contains(id)) {
@@ -224,6 +246,10 @@ final class FlutterFramePipeline {
         throw UnsupportedError('Unknown scene node kind: $kind');
       }
       final id = _meshId(node);
+      // what was kept for it, read before anything is written over it
+      final before = _fingerprints[id];
+      final placedBefore = _worldMatrices[id];
+      final opacityBefore = _opacities[id];
       final season = _seasoned(node) ? frame.season : null;
       // A retained mesh is uploaded once where it was authored and moved by its matrix. An instanced
       // node keeps one copy of its geometry, drawn once per instance with that instance's matrix and
@@ -237,7 +263,6 @@ final class FlutterFramePipeline {
       if (instanced && tintable && !placeInstances && retainTransforms && _mounted.contains(id)) {
         // moving is the same instances standing somewhere else; a batch that gains or loses some
         // (scenery joined a cell at a time as the ground arrives) is baked again instead
-        final before = _fingerprints[id];
         final was = before is Map ? before['instanceMatrices'] : null;
         final now = node['instanceMatrices'];
         if (before is Map && was is List && now is List && was.length == now.length &&
@@ -272,14 +297,13 @@ final class FlutterFramePipeline {
       // Packet records keep their unchanged arrays across deltas. Compare those by identity
       // before looking at their contents. Unversioned callers may edit their own arrays in place.
       final fingerprint = frame.generation == null ? jsonEncode(meshState) : meshState;
-      if (!next.add(id)) {
+      if (!next.add(id) && !inPlace) {
         throw FormatException('Two scene nodes are both named $id');
       }
       fingerprints[id] = fingerprint;
-      final upload = frame.full || !_sameMeshValue(_fingerprints[id], fingerprint);
+      final upload = frame.full || !_sameMeshValue(before, fingerprint);
       if (reasons != null && upload && !frame.full) {
         // why this mesh goes again, for the playtest log: new, or the first field that differs
-        final before = _fingerprints[id];
         final reason = before is! Map ? 'new_$kind' : (meshState.keys.firstWhere(
             (key) => !_sameMeshValue(before[key], meshState[key]), orElse: () => 'other'));
         reasons[reason] = (reasons[reason] ?? 0) + 1;
@@ -288,7 +312,7 @@ final class FlutterFramePipeline {
         final placement = instanced
             ? [node['world'], node['instanceMatrices'], node['instanceColours']]
             : node['world'];
-        if (upload || !_sameMeshValue(_worldMatrices[id], placement)) {
+        if (upload || !_sameMeshValue(placedBefore, placement)) {
           final placed = instanced ? _instancePlacements(node) : _placement(_numbers(placement));
           if (placed == null) {
             // no instances left to draw: nothing to mount until some come back
@@ -302,7 +326,7 @@ final class FlutterFramePipeline {
       }
       final opacity = ((node['material'] as Map)['opacity'] as num?)?.toDouble() ?? 1;
       opacities[id] = opacity;
-      if (!upload && _opacities[id] != opacity) opacityChanges[id] = opacity;
+      if (!upload && opacityBefore != opacity) opacityChanges[id] = opacity;
       if (!upload) continue;
       final bakeBegan = timing?.now;
       final mesh = _mesh(
@@ -325,10 +349,10 @@ final class FlutterFramePipeline {
       }
       uploads.add(mesh);
     }
-    final removed = _mounted.difference(next).toList();
-    final order = next.toList();
-    var sameOrder = !frame.full && removed.isEmpty && order.length == _sentOrder.length;
-    for (var i = 0; sameOrder && i < order.length; i++) { sameOrder = order[i] == _sentOrder[i]; }
+    final removed = inPlace ? const <String>[] : _mounted.difference(next).toList();
+    final order = inPlace ? _sentOrder : next.toList();
+    var sameOrder = inPlace || (!frame.full && removed.isEmpty && order.length == _sentOrder.length);
+    for (var i = 0; !inPlace && sameOrder && i < order.length; i++) { sameOrder = order[i] == _sentOrder[i]; }
     if (frame.generation case final generation?) {
       final prepared = timing?.now;
       await renderer.applyScene(generation: generation, full: frame.full,
@@ -358,6 +382,8 @@ final class FlutterFramePipeline {
     }
     _needsFull = false;
     _season = seasonState;
+    // a delta in place wrote what it changed into what is kept already
+    if (inPlace) return;
     _sentOrder = order;
     _opacities = opacities;
     _moving.retainAll(next);
