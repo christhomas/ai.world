@@ -133,6 +133,9 @@ final class FlutterFramePipeline {
   final Set<String> _mounted = <String>{};
   final Map<String, Object> _fingerprints = <String, Object>{};
   Map<String, Object?> _worldMatrices = {};
+  /// Each mounted mesh's opacity. It is a uniform the renderer sets per mesh, not baked into the
+  /// vertices, so fading rain sends a number instead of its every drop again.
+  Map<String, double> _opacities = {};
   Object? _season;
   /// Instanced nodes seen to move. GLES2 draws a placed instance with a call of its own, so a node
   /// is baked into one buffer, drawn at once, until its instances first move; then its one copy of
@@ -177,6 +180,8 @@ final class FlutterFramePipeline {
     final uploads = <RenderMesh>[];
     final transforms = <String, Map<String, Object>>{};
     final worldMatrices = <String, Object?>{};
+    final opacities = <String, double>{};
+    final opacityChanges = <String, double>{};
     final fingerprints = <String, Object>{};
     final next = <String>{};
     var baking = 0;
@@ -194,6 +199,7 @@ final class FlutterFramePipeline {
             next.add(id);
             fingerprints[id] = _fingerprints[id]!;
             if (_worldMatrices.containsKey(id)) worldMatrices[id] = _worldMatrices[id];
+            if (_opacities[id] case final opacity?) opacities[id] = opacity;
           }
           continue;
         }
@@ -252,7 +258,7 @@ final class FlutterFramePipeline {
           'instanceMatrices': node['instanceMatrices'],
           'instanceColours': node['instanceColours'],
         },
-        'material': node['material'],
+        'material': _withoutOpacity(node['material']),
         'visible': node['visible'],
         'kind': kind,
         'castShadow': node['castShadow'],
@@ -292,6 +298,9 @@ final class FlutterFramePipeline {
         }
         worldMatrices[id] = placement;
       }
+      final opacity = ((node['material'] as Map)['opacity'] as num?)?.toDouble() ?? 1;
+      opacities[id] = opacity;
+      if (!upload && _opacities[id] != opacity) opacityChanges[id] = opacity;
       if (!upload) continue;
       final bakeBegan = timing?.now;
       final mesh = _mesh(
@@ -309,6 +318,7 @@ final class FlutterFramePipeline {
         fingerprints.remove(id);
         transforms.remove(id);
         worldMatrices.remove(id);
+        opacities.remove(id);
         continue;
       }
       uploads.add(mesh);
@@ -320,7 +330,8 @@ final class FlutterFramePipeline {
         projection: Float32List.fromList(projection), world: Float32List.fromList(world),
         background: frame.background ?? 0x080b18, renderTimeMs: frame.renderTimeMs,
         fog: frame.fog, coast: frame.coast, nodes: lights, cutaway: cutaway,
-        meshes: uploads, removed: frame.full ? [] : removed, meshIds: next.toList(), transforms: transforms);
+        meshes: uploads, removed: frame.full ? [] : removed, meshIds: next.toList(), transforms: transforms,
+        opacities: opacityChanges);
       if (timing != null) {
         final ready = timing.now;
         timing.record('bake', prepared! - began!);
@@ -342,6 +353,7 @@ final class FlutterFramePipeline {
     }
     _needsFull = false;
     _season = seasonState;
+    _opacities = opacities;
     _moving.retainAll(next);
     _worldMatrices = worldMatrices;
     _fingerprints
@@ -354,6 +366,10 @@ final class FlutterFramePipeline {
 
   /// Whether an instanced node's instances are all left their own colour (none given, or white).
   static bool _plainInstances(Object? colours) => colours == null || _numbers(colours).every((c) => c == 1);
+
+  /// A material as it decides what is baked: everything but its opacity, which is sent on its own.
+  static Object? _withoutOpacity(Object? material) =>
+      material is Map && material.containsKey('opacity') ? ({...material}..remove('opacity')) : material;
 
   /// Where one retained mesh stands: its matrix, the matrix for its normals, and whether it mirrors.
   static Map<String, Object> _placement(List<double> model) => {

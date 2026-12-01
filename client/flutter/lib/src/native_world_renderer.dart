@@ -141,13 +141,14 @@ final class NativeWorldRenderer {
       double? renderTimeMs, Map<String, dynamic>? fog, Map<String, dynamic>? coast,
       required List<Map<String, dynamic>> nodes, required CutawayState cutaway,
       required List<RenderMesh> meshes, required List<String> removed, required List<String> meshIds,
-      Map<String, Map<String, Object>> transforms = const {}}) =>
+      Map<String, Map<String, Object>> transforms = const {}, Map<String, double> opacities = const {}}) =>
     _invoke('applyScene', {
       'generation': generation, 'full': full, 'meshIds': meshIds,
       'frame': _sceneMessage(projection: projection, world: world, background: background,
         renderTimeMs: renderTimeMs, fog: fog, coast: coast, nodes: nodes),
       'cutaway': cutaway.toMessage(), 'meshes': meshes.map(_meshMessage).toList(), 'removed': removed,
       if (transforms.isNotEmpty) 'transforms': transforms,
+      if (opacities.isNotEmpty) 'opacities': opacities,
     });
 
   static Map<String, Object> _sceneMessage({

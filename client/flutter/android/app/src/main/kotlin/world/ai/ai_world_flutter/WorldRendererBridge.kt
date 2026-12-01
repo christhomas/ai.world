@@ -94,9 +94,13 @@ class WorldRendererBridge(
                                 tints?.copyOfRange(i * 3, i * 3 + 3) ?: MeshTransform.WHITE)
                         }
                     }
+                    // a mesh's opacity alone, which it draws with as a uniform: nothing to upload again
+                    val opacities = call.argument<Map<String, Number>>("opacities").orEmpty().mapValues { (_, value) ->
+                        value.toFloat().also { check(it.isFinite() && it >= 0f && it <= 1f) { "invalid mesh opacity" } }
+                    }
                     renderer.applyScene(call.argument<Number>("generation")?.toLong() ?: error("generation missing"),
                         call.argument<Boolean>("full") ?: error("full missing"),
-                        call.argument<List<String>>("meshIds") ?: error("meshIds missing"), meshes, transforms,
+                        call.argument<List<String>>("meshIds") ?: error("meshIds missing"), meshes, transforms, opacities,
                         call.argument<List<String>>("removed") ?: error("removed missing"), {
                             renderer.sceneFrame(projection, world, frame.argument<Int>("background") ?: 0x080b18,
                                 frame.argument<List<Map<String, Any>>>("lights") ?: emptyList(),
@@ -193,7 +197,7 @@ private data class MeshTransform(val world: FloatArray, val normal: FloatArray, 
     companion object { val WHITE = floatArrayOf(1f, 1f, 1f) }
 }
 private data class GpuMesh(val parts: List<GpuPart>,
-    val castShadow: Boolean, val receiveShadow: Boolean, val opacity: Float, val emissive: FloatArray,
+    val castShadow: Boolean, val receiveShadow: Boolean, var opacity: Float, val emissive: FloatArray,
     val blend: String, val depthWrite: Boolean, val depthTest: Boolean, val doubleSided: Boolean, val backSide: Boolean,
     val renderOrder: Int, val transparent: Boolean, val localCenter: FloatArray, val localRadius: Float) {
     var center = localCenter
@@ -395,7 +399,7 @@ private class GLWorldRenderer(
 
     /** One turn on the GL thread: no draw can observe a partially applied generation. */
     fun applyScene(generation: Long, full: Boolean, meshIds: List<String>, updates: Map<String, Mesh>,
-        transforms: Map<String, List<MeshTransform>>,
+        transforms: Map<String, List<MeshTransform>>, opacities: Map<String, Float>,
         removed: List<String>, globals: () -> Unit, reply: (Result<Unit>) -> Unit) {
         if (!running || !handler.post {
             val outcome = runCatching {
@@ -415,6 +419,7 @@ private class GLWorldRenderer(
                 updates.keys.forEach { meshTransforms.remove(it) }
                 meshTransforms.putAll(transforms)
                 transforms.forEach { (id, transform) -> if (id !in pending) gpu[id]?.place(transform) }
+                opacities.forEach { (id, opacity) -> if (id !in pending) gpu[id]?.opacity = opacity }
                 globals()
                 sceneGeneration.commit(generation)
                 sceneMeshOrder = meshIds.toList()

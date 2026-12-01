@@ -295,6 +295,42 @@ void main() {
     expect(again.nodes[1]['id'], 3);
   });
 
+  test('a fading mesh sends its opacity, not its geometry again', () async {
+    const channel = MethodChannel('world.ai/scene-opacity');
+    final calls = <Map>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'create') return 75;
+      if (call.method == 'applyScene') calls.add(call.arguments as Map);
+      return null;
+    });
+    final renderer = await NativeWorldRenderer.create(width: 1280, height: 720, channel: channel);
+    final pipeline = FlutterFramePipeline(renderer, retainTransforms: true);
+    final cache = SceneGeometryCache();
+    const identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    final camera = {'orthographic': true, 'projection': identity, 'world': identity};
+    final fields = {'version': 1, 'removed': <String>[], 'released': <String>[], 'changes': <Object>[]};
+    Map<String, Object> rain(double opacity) => {
+      'id': 1, 'parent': null, 'kind': 'mesh', 'visible': true, 'world': identity, 'geometryId': 'g1',
+      'material': {'intent': 'lit', 'transparent': true, 'opacity': opacity},
+    };
+    await pipeline.draw(SceneFrame.fromJson({
+      ...fields, 'full': true, 'generation': 1, 'order': ['1'],
+      'frame': {'camera': camera, 'nodes': [rain(0.5)]},
+      'geometries': {'g1': {'attributes': {
+        'position': {'size': 3, 'values': <double>[0, 0, 0, 1, 0, 0, 0, 1, 0]},
+      }, 'indices': [0, 1, 2]}},
+    }, geometryCache: cache));
+    expect(((calls.single['meshes'] as List).single as Map)['opacity'], 0.5);
+    await pipeline.draw(SceneFrame.fromJson({
+      ...fields, 'full': false, 'generation': 2, 'geometries': <String, Object>{},
+      'frame': {'camera': camera, 'nodes': [rain(0.4)]},
+    }, geometryCache: cache));
+    expect(calls.last['meshes'], isEmpty);
+    expect(calls.last['opacities'], {'scene:1': 0.4});
+    await renderer.dispose();
+  });
+
   test('a hosted delta looks again only at the nodes it changed', () async {
     const channel = MethodChannel('world.ai/scene-delta');
     final calls = <Map>[];
