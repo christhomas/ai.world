@@ -219,6 +219,7 @@ void main() {
     List<double> at(double x) => [...identity]..[12] = x;
     Future<Map> draw(double frost) async {
       final pipeline = FlutterFramePipeline(renderer, retainTransforms: true);
+      final cache = SceneGeometryCache();
       await pipeline.draw(SceneFrame.fromJson({
         'version': 1, 'removed': <String>[], 'released': <String>[],
         'full': true, 'generation': 1, 'order': ['1'], 'changes': <Object>[],
@@ -234,7 +235,17 @@ void main() {
         'geometries': {'g1': {'attributes': {
           'position': {'size': 3, 'values': <double>[0, 0, 0, 1, 0, 0, 0, 1, 0]},
         }, 'indices': [0, 1, 2]}},
-      }, geometryCache: SceneGeometryCache()));
+      }, geometryCache: cache));
+      // its instances move, which is when a node stops being baked if its colours allow it
+      await pipeline.draw(SceneFrame.fromJson({
+        'version': 1, 'removed': <String>[], 'released': <String>[], 'full': false, 'generation': 2,
+        'frame': {
+          'camera': {'orthographic': true, 'projection': identity, 'world': identity},
+          'season': {'multiply': [0.5, 1, 1], 'frost': frost, 'snow': 0xffffff}, 'nodes': <Object>[],
+        },
+        'geometries': <String, Object>{},
+        'changes': [{'id': 1, 'instanceMatrices': <double>[...at(3), ...at(4)]}],
+      }, geometryCache: cache));
       return calls.last;
     }
     final summer = await draw(0);
@@ -331,23 +342,29 @@ void main() {
         'position': {'size': 3, 'values': <double>[0, 0, 0, 1, 0, 0, 0, 1, 0]},
       }, 'indices': [0, 1, 2]}},
     }, geometryCache: cache));
+    // a node that has not moved is baked into one buffer, so all its instances are one draw
     final first = calls.single;
-    // one copy of the geometry, where it was authored, white: the instances are placed and tinted natively
-    final mesh = (first['meshes'] as List).single as Map;
+    expect((((first['meshes'] as List).single as Map)['vertices'] as Float32List).length, 6 * RenderMesh.floatsPerVertex);
+    expect(first['transforms'], isNull);
+
+    Future<void> move(int generation, List<double> matrices) => pipeline.draw(SceneFrame.fromJson({
+      ...fields, 'full': false, 'generation': generation, 'frame': frame, 'geometries': <String, Object>{},
+      'changes': [{'id': 1, 'instanceMatrices': matrices}],
+    }, geometryCache: cache));
+    // once it moves: one copy of the geometry, where it was authored, white; placed and tinted natively
+    await move(2, <double>[...at(3), ...at(4)]);
+    final mesh = (calls.last['meshes'] as List).single as Map;
     expect((mesh['vertices'] as Float32List).length, 3 * RenderMesh.floatsPerVertex);
     expect((mesh['vertices'] as Float32List)[6], 1);
-    final placed = (first['transforms'] as Map)['scene:1'] as Map;
-    expect(placed['world'], [...at(1), ...at(2)]);
+    final placed = (calls.last['transforms'] as Map)['scene:1'] as Map;
+    expect(placed['world'], [...at(3), ...at(4)]);
     expect((placed['normal'] as Float32List).length, 18);
     expect(placed['mirrors'], [0, 0]);
     expect(placed['tints'], [1, 0.5, 0.25, 1, 1, 1]);
-
-    await pipeline.draw(SceneFrame.fromJson({
-      ...fields, 'full': false, 'generation': 2, 'frame': frame, 'geometries': <String, Object>{},
-      'changes': [{'id': 1, 'instanceMatrices': <double>[...at(3), ...at(4)]}],
-    }, geometryCache: cache));
+    // and from then on moving sends only where its instances are
+    await move(3, <double>[...at(5), ...at(6)]);
     expect(calls.last['meshes'], isEmpty);
-    expect(((calls.last['transforms'] as Map)['scene:1'] as Map)['world'], [...at(3), ...at(4)]);
+    expect(((calls.last['transforms'] as Map)['scene:1'] as Map)['world'], [...at(5), ...at(6)]);
     await renderer.dispose();
   });
 

@@ -134,6 +134,10 @@ final class FlutterFramePipeline {
   final Map<String, Object> _fingerprints = <String, Object>{};
   Map<String, Object?> _worldMatrices = {};
   Object? _season;
+  /// Instanced nodes seen to move. GLES2 draws a placed instance with a call of its own, so a node
+  /// is baked into one buffer, drawn at once, until its instances first move; then its one copy of
+  /// the geometry is placed per instance from then on, and moving costs no more uploads.
+  final Set<String> _moving = <String>{};
   static const _identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
   final _timing = tvPlaytestTiming ? TvPlaytestTiming('submit') : null;
 
@@ -221,7 +225,16 @@ final class FlutterFramePipeline {
       // only frosted nodes with coloured instances are still baked.
       final instanced = kind == 'instances';
       final tintable = season == null || season.frost == 0 || _plainInstances(node['instanceColours']);
-      final retained = retainTransforms && frame.generation != null && (kind == 'mesh' || (instanced && tintable)) &&
+      var placeInstances = instanced && tintable && _moving.contains(id);
+      if (instanced && tintable && !placeInstances && retainTransforms && _mounted.contains(id)) {
+        final before = _fingerprints[id];
+        if (before is Map && (!_sameMeshValue(before['instanceMatrices'], node['instanceMatrices']) ||
+            !_sameMeshValue(before['world'], node['world']))) {
+          _moving.add(id);
+          placeInstances = true;
+        }
+      }
+      final retained = retainTransforms && frame.generation != null && (kind == 'mesh' || placeInstances) &&
           node['geometryId'] != null && (node['material'] as Map)['intent'] != 'water';
       final meshState = <String, Object?>{
         'geometryId': node['geometryId'],
@@ -325,6 +338,7 @@ final class FlutterFramePipeline {
     }
     _needsFull = false;
     _season = seasonState;
+    _moving.retainAll(next);
     _worldMatrices = worldMatrices;
     _fingerprints
       ..clear()
