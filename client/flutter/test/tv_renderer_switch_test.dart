@@ -72,6 +72,21 @@ void main() {
     expect(find.byKey(const ValueKey('tv-renderer-notice')), findsNothing);
   });
 
+  testWidgets('both sticks clicked one after the other also flip, as a remote key script sends them', (tester) async {
+    final log = <String>[];
+    await tester.pumpWidget(app(log));
+    await tester.pumpAndSettle();
+    await simulateKeyDownEvent(LogicalKeyboardKey.gameButtonThumbLeft);
+    await simulateKeyUpEvent(LogicalKeyboardKey.gameButtonThumbLeft);
+    await simulateKeyDownEvent(LogicalKeyboardKey.gameButtonThumbRight);
+    await simulateKeyUpEvent(LogicalKeyboardKey.gameButtonThumbRight);
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('native'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump();
+  });
+
   testWidgets('the kept choice is shown first, without starting the other side', (tester) async {
     File('${root.path}/tv-renderer').writeAsStringSync('native');
     final log = <String>[];

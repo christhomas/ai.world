@@ -48,7 +48,7 @@ pattern instead of the game, and `TV_VIDEO_SOFTWARE_GL=1` draws with SwiftShader
 device is unavailable. Both are for measurement only.
 
 A build configured with both `TV_GAME_HOST` and `TV_VIDEO_HOST` carries both renderers: the TV
-drawing the world itself, and the Ryzen's video of it. Click both thumbsticks together to flip
+drawing the world itself, and the Ryzen's video of it. Click both thumbsticks together (within 0.4 s of each other) to flip
 between them; the app keeps the last choice. `TV_RENDERER=native` or `video` (the default) picks
 the first one shown on a fresh install. The two sides play separate games: flipping away from
 the TV renderer saves and leaves its game, and the video side picks up its demo world where it

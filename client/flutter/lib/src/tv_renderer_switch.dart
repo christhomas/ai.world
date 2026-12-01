@@ -9,7 +9,8 @@ import 'state_engine.dart';
 /// Which picture the TV shows: the world drawn by the TV itself, or the Ryzen's video of it.
 enum TvRenderer { native, video }
 
-/// Holds both TV renderers in one app. Clicking both thumbsticks together flips between them.
+/// Holds both TV renderers in one app. Clicking both thumbsticks together (each within [window] of
+/// the other) flips between them.
 ///
 /// Only one side is ever mounted. Both sides own the gamepad platform channel and the video side
 /// owns a decoder surface, so the old side is fully disposed for one empty frame before the new
@@ -25,6 +26,7 @@ class TvRendererSwitch extends StatefulWidget {
   final Future<Directory> Function()? storageRoot;
 
   static final chord = {LogicalKeyboardKey.gameButtonThumbLeft, LogicalKeyboardKey.gameButtonThumbRight};
+  static const window = Duration(milliseconds: 400);
 
   @override
   State<TvRendererSwitch> createState() => _TvRendererSwitchState();
@@ -34,7 +36,7 @@ class _TvRendererSwitchState extends State<TvRendererSwitch> {
   late TvRenderer _shown = widget.initial;
   // Nothing is shown until the kept choice is read, so the other side never starts a session.
   bool _switching = true;
-  final Set<LogicalKeyboardKey> _down = {};
+  final Map<LogicalKeyboardKey, Duration> _pressed = {};
   File? _choice;
   String? _notice;
   Timer? _noticeTimer;
@@ -64,10 +66,13 @@ class _TvRendererSwitchState extends State<TvRendererSwitch> {
   bool _key(KeyEvent event) {
     final key = event.logicalKey;
     if (!TvRendererSwitch.chord.contains(key)) return false;
-    if (event is KeyUpEvent) {
-      _down.remove(key);
-    } else if (event is KeyDownEvent && _down.add(key) && _down.length == TvRendererSwitch.chord.length) {
-      _flip(_shown == TvRenderer.native ? TvRenderer.video : TvRenderer.native);
+    if (event is KeyDownEvent) {
+      final other = _pressed[TvRendererSwitch.chord.firstWhere((k) => k != key)];
+      _pressed[key] = event.timeStamp;
+      if (other != null && (event.timeStamp - other).abs() <= TvRendererSwitch.window) {
+        _pressed.clear();
+        _flip(_shown == TvRenderer.native ? TvRenderer.video : TvRenderer.native);
+      }
     }
     return true;
   }
