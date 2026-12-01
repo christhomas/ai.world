@@ -37,7 +37,10 @@ class WorldRendererBridge(
 
     init { channel.setMethodCallHandler(this) }
 
-    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) =
+        PlatformTiming.time("renderer.${call.method}") { handle(call, result) }
+
+    private fun handle(call: MethodCall, result: MethodChannel.Result) {
         try {
             when (call.method) {
                 "supportsCoast" -> result.success(gles3)
@@ -49,6 +52,7 @@ class WorldRendererBridge(
                     try {
                         entry.surfaceTexture().setDefaultBufferSize(width, height)
                         val timing = call.argument<Int>("playtestTiming") == 1
+                        if (timing) PlatformTiming.enabled = true
                         val drawOnDemand = call.argument<Int>("drawOnDemand") == 1
                         renderers[entry.id()] = GLWorldRenderer(entry, width, height, gles3, timing, drawOnDemand)
                         result.success(entry.id())

@@ -27,7 +27,8 @@ final class SceneGeometryCache {
   /// [build] gets the frame, every node in draw order and, for a delta, the keys of the nodes this
   /// packet added or changed; null when everything must be looked at again.
   T resolve<T>(Map<String, dynamic> json,
-      T Function(Map<String, dynamic> frame, List<Map<String, dynamic>> nodes, Set<String>? touched) build) {
+      T Function(Map<String, dynamic> frame, List<Map<String, dynamic>> nodes, Set<String>? touched,
+          Map<String, int>? places) build) {
     final versioned = json.containsKey('version') || json.containsKey('generation') || _generation != null;
     try {
       final frame = json['frame'] is Map ? Map<String, dynamic>.from(json['frame'] as Map) : json;
@@ -62,6 +63,8 @@ final class SceneGeometryCache {
       List<Map<String, dynamic>> nodes;
       Set<String>? delta;
       var places = _places;
+      // each node's place, for a delta that changed nodes in place and nothing else
+      Map<String, int>? inPlaces;
       if (versioned) {
         records = full ? {} : Map.of(_nodes);
         final touched = <String>{};
@@ -119,6 +122,7 @@ final class SceneGeometryCache {
         final inPlace = !full && json['order'] == null && released.isEmpty && removed.isEmpty &&
             _resolved.length == order.length && touched.every(_places.containsKey);
         if (inPlace) {
+          inPlaces = places;
           nodes = List.of(_resolved);
           for (final key in touched) { nodes[places[key]!] = resolveNode(key, places); }
         } else {
@@ -130,7 +134,7 @@ final class SceneGeometryCache {
           _geometry(Map<String, dynamic>.from(raw as Map), geometries, released)).toList();
       }
       // Parsing the globals is part of the transaction too.
-      final result = build(frame, nodes, delta);
+      final result = build(frame, nodes, delta, inPlaces);
       for (final id in released) { geometries.remove(id); }
       _geometries = geometries;
       if (versioned) {
