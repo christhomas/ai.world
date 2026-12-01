@@ -169,6 +169,7 @@ final class FlutterFramePipeline {
     final fingerprints = <String, Object>{};
     final next = <String>{};
     var baking = 0;
+    final reasons = timing == null ? null : <String, int>{};
     for (final node in frame.nodes) {
       if (node['visible'] == false) continue;
       final kind = node['kind'];
@@ -225,6 +226,13 @@ final class FlutterFramePipeline {
       }
       fingerprints[id] = fingerprint;
       final upload = frame.full || !_sameMeshValue(_fingerprints[id], fingerprint);
+      if (reasons != null && upload && !frame.full) {
+        // why this mesh goes again, for the playtest log: new, or the first field that differs
+        final before = _fingerprints[id];
+        final reason = before is! Map ? 'new_$kind' : (meshState.keys.firstWhere(
+            (key) => !_sameMeshValue(before[key], meshState[key]), orElse: () => 'other'));
+        reasons[reason] = (reasons[reason] ?? 0) + 1;
+      }
       if (retained) {
         final placement = instanced
             ? [node['world'], node['instanceMatrices'], node['instanceColours']]
@@ -277,6 +285,7 @@ final class FlutterFramePipeline {
         // (counts are written as milliseconds so they share the report's format)
         timing.record('mesh', baking);
         timing.record('uploads', uploads.length * 1000);
+        reasons?.forEach((reason, count) => timing.record('why_$reason', count * 1000));
         timing.record('kfloats', uploads.fold<int>(0, (n, mesh) => n + mesh.vertices.length) ~/ 1000 * 1000);
         timing.record('native', ready - prepared);
       }
