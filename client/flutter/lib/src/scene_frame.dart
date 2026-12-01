@@ -227,9 +227,13 @@ final class FlutterFramePipeline {
       final tintable = season == null || season.frost == 0 || _plainInstances(node['instanceColours']);
       var placeInstances = instanced && tintable && _moving.contains(id);
       if (instanced && tintable && !placeInstances && retainTransforms && _mounted.contains(id)) {
+        // moving is the same instances standing somewhere else; a batch that gains or loses some
+        // (scenery joined a cell at a time as the ground arrives) is baked again instead
         final before = _fingerprints[id];
-        if (before is Map && (!_sameMeshValue(before['instanceMatrices'], node['instanceMatrices']) ||
-            !_sameMeshValue(before['world'], node['world']))) {
+        final was = before is Map ? before['instanceMatrices'] : null;
+        final now = node['instanceMatrices'];
+        if (before is Map && was is List && now is List && was.length == now.length &&
+            (!_sameMeshValue(was, now) || !_sameMeshValue(before['world'], node['world']))) {
           _moving.add(id);
           placeInstances = true;
         }

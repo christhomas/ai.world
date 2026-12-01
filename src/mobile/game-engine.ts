@@ -13,6 +13,7 @@ import type { WorldInvite } from '../../server/protocol';
 import type { WorldKind } from '../world/countries';
 import type { Vault } from '../../server/vault';
 import { ScenePackets, plainArrays, type PackArray, type PackInstanceMatrices } from './scene-packet';
+import { SceneryMerger } from '../render/flutter-scenery';
 import { Portraits } from './portraits';
 import { ParcelLink } from './parcel-link';
 import { MapModels } from './map-model';
@@ -145,12 +146,14 @@ const json = (value: unknown): Json => JSON.parse(JSON.stringify(value, plainArr
  * - `dispose` saves nothing more and lets everything go.
  */
 export function create(session: string, optionsText: string, worldLink?: WorldLinkFactory,
-  packInstances?: PackInstanceMatrices, packArray?: PackArray):
+  packInstances?: PackInstanceMatrices, packArray?: PackArray, mergeScenery?: boolean):
     { request(text: string): string; deliverJobs(text: string): void } {
   const options = optionsFrom(optionsText);
   const gate = new RequestGate(session);
   const store = savedInMemory();
   const packets = new ScenePackets(undefined, undefined, packInstances, packArray);
+  // an app that draws every node with a call of its own asks for still scenery a cell at a time
+  const scenery = mergeScenery ? new SceneryMerger() : null;
   const portraits = new Portraits();
   const parcels = new ParcelLink();
   const world = new KeptWorld(options.world);
@@ -310,7 +313,8 @@ export function create(session: string, optionsText: string, worldLink?: WorldLi
             const frame = capturing ? host.recording.last : null;
             // the packet is serialised once, by the reply below, in this same call: copying it through
             // JSON first only doubled the most expensive part of a step on the TV host
-            const packet = frame ? packets.packet(options.coast === false ? { ...frame, coast: null } : frame) : null;
+            const shaped = frame && scenery ? scenery.merge(frame) : frame;
+            const packet = shaped ? packets.packet(options.coast === false ? { ...shaped, coast: null } : shaped) : null;
             const shown = presentation(packet as unknown as Json | null);
             if (!options.deferMapPicture && !mapDrawn) {
               shown.models.mapPicture = json(host.mapPicture());
