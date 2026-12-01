@@ -371,12 +371,14 @@ final class FlutterFramePipeline {
   static Object? _withoutOpacity(Object? material) =>
       material is Map && material.containsKey('opacity') ? ({...material}..remove('opacity')) : material;
 
+  static final _scratch = Float64List(16);
+
   /// Where one retained mesh stands: its matrix, the matrix for its normals, and whether it mirrors.
-  static Map<String, Object> _placement(List<double> model) => {
-        'world': Float32List.fromList(model),
-        'normal': Float32List.fromList(_normalMatrix(model)),
-        'mirrored': _linearDeterminant(model) < 0,
-      };
+  static Map<String, Object> _placement(List<double> model) {
+    final normal = Float32List(9);
+    final mirrored = _normalInto(model, normal, 0);
+    return {'world': Float32List.fromList(model), 'normal': normal, 'mirrored': mirrored};
+  }
 
   /// Every instance of a retained instanced node, packed: sixteen numbers of matrix, nine of normal
   /// matrix, a mirror flag and three of colour for each. Null when it has no instance to draw.
@@ -394,12 +396,13 @@ final class FlutterFramePipeline {
     }
     final models = Float32List(count * 16), normals = Float32List(count * 9);
     final mirrors = Float32List(count), tints = Float32List(count * 3)..fillRange(0, count * 3, 1);
+    // every scene, for every moving instance: no list is made along the way
+    final model = _scratch;
     for (var i = 0; i < count; i++) {
-      final model = _multiply(world, matrices.sublist(i * 16, i * 16 + 16));
+      _multiplyInto(world, matrices, i * 16, model);
       models.setRange(i * 16, i * 16 + 16, model);
-      normals.setRange(i * 9, i * 9 + 9, _normalMatrix(model));
-      mirrors[i] = _linearDeterminant(model) < 0 ? 1 : 0;
-      if (colours != null) tints.setRange(i * 3, i * 3 + 3, colours.sublist(i * 3, i * 3 + 3));
+      mirrors[i] = _normalInto(model, normals, i * 9) ? 1 : 0;
+      if (colours != null) tints.setRange(i * 3, i * 3 + 3, colours, i * 3);
     }
     return {'world': models, 'normal': normals, 'mirrors': mirrors, 'tints': tints};
   }
@@ -665,6 +668,34 @@ bool _sameMeshValue(Object? before, Object? after) {
 List<double> _numbers(Object? values) =>
     values is Float32List ? values :
       (values as List).map((value) => (value as num).toDouble()).toList();
+
+/// [a] times the matrix at [offset] in [b], column-major, into [out]: the product without a list
+/// made for every row and column of it.
+void _multiplyInto(List<double> a, List<double> b, int offset, List<double> out) {
+  for (var column = 0; column < 4; column++) {
+    final b0 = b[offset + column * 4], b1 = b[offset + column * 4 + 1];
+    final b2 = b[offset + column * 4 + 2], b3 = b[offset + column * 4 + 3];
+    for (var row = 0; row < 4; row++) {
+      out[column * 4 + row] = a[row] * b0 + a[4 + row] * b1 + a[8 + row] * b2 + a[12 + row] * b3;
+    }
+  }
+}
+
+/// The normal matrix of [m] into [out] at [at], as [_normalMatrix] makes it; whether [m] mirrors.
+bool _normalInto(List<double> m, List<double> out, int at) {
+  final a0 = m[0], a1 = m[1], a2 = m[2];
+  final b0 = m[4], b1 = m[5], b2 = m[6];
+  final c0 = m[8], c1 = m[9], c2 = m[10];
+  final u0 = b1 * c2 - b2 * c1, u1 = b2 * c0 - b0 * c2, u2 = b0 * c1 - b1 * c0;
+  final determinant = a0 * u0 + a1 * u1 + a2 * u2;
+  if (determinant == 0) throw const FormatException('Scene node transform is singular');
+  out[at] = u0 / determinant; out[at + 1] = u1 / determinant; out[at + 2] = u2 / determinant;
+  out[at + 3] = (c1 * a2 - c2 * a1) / determinant; out[at + 4] = (c2 * a0 - c0 * a2) / determinant;
+  out[at + 5] = (c0 * a1 - c1 * a0) / determinant;
+  out[at + 6] = (a1 * b2 - a2 * b1) / determinant; out[at + 7] = (a2 * b0 - a0 * b2) / determinant;
+  out[at + 8] = (a0 * b1 - a1 * b0) / determinant;
+  return determinant < 0;
+}
 
 List<double> _multiply(List<double> a, List<double> b) =>
     List<double>.generate(16, (index) {
