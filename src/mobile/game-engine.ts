@@ -308,7 +308,10 @@ export function create(session: string, optionsText: string, worldLink?: WorldLi
             host.frame(ms);
             wantScene = false;
             const frame = capturing ? host.recording.last : null;
-            const shown = presentation(frame ? json(packets.packet(options.coast === false ? { ...frame, coast: null } : frame)) : null);
+            // the packet is serialised once, by the reply below, in this same call: copying it through
+            // JSON first only doubled the most expensive part of a step on the TV host
+            const packet = frame ? packets.packet(options.coast === false ? { ...frame, coast: null } : frame) : null;
+            const shown = presentation(packet as unknown as Json | null);
             if (!options.deferMapPicture && !mapDrawn) {
               shown.models.mapPicture = json(host.mapPicture());
               mapDrawn = true;
