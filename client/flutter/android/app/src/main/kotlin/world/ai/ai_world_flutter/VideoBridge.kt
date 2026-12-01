@@ -6,7 +6,9 @@ import android.media.MediaFormat
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.Process
 import android.util.Log
+import android.view.Choreographer
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -16,10 +18,17 @@ import io.flutter.plugin.common.MethodChannel
 import java.nio.ByteBuffer
 import kotlin.math.ceil
 
-/** Presents Annex B H.264 access units directly to an Android decoder surface. */
+/**
+ * Presents Annex B H.264 access units directly to an Android decoder surface.
+ *
+ * The decoder runs in asynchronous mode on a display-priority thread, so a decoded frame is
+ * scheduled the moment it exists instead of when the next network frame happens to arrive.
+ * Each frame is released for one display refresh of its own, at the capture spacing plus the
+ * smallest delay that recent arrival jitter allows.
+ */
 internal class VideoBridge(messenger: BinaryMessenger, private val activity: Activity) {
     private val channel = MethodChannel(messenger, "world.ai/video")
-    private val thread = HandlerThread("ai-world-video").apply { start() }
+    private val thread = HandlerThread("ai-world-video", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
     private val main = Handler(Looper.getMainLooper())
     private var view: SurfaceView? = null
@@ -28,18 +37,53 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
     private var dimensions = 0 to 0
     private var frameRate = 0
     private var timestampBytes = 0
-    private var clockOffsetNs = 0L
     private var previousPtsUs = -1L
     private var previousArrivalNs = 0L
+
+    // Access units wait here until the decoder offers an input buffer.
+    private val waiting = ArrayDeque<Pair<ByteArray, Long>>()
+    private val inputs = ArrayDeque<Int>()
+
+    // Presentation clock: the capture timestamp plus an offset, placed on the display's refreshes.
+    private var refreshNs = 16_666_667L
+    private var vsyncNs = 0L
+    private var vsyncWanted = false
+    private var offsetNs = Long.MIN_VALUE
+    private var lastSlotNs = 0L
+    private val delays = LongArray(120)
+    private var delayCount = 0
+
+    // Diagnostics, logged every five seconds.
+    private val arrivals = LongArray(64)
+    private val arrivalPts = LongArray(64)
+    private var arrivalAt = 0
     private var previousRenderNs = 0L
     private var started = 0L
     private var rendered = 0
     private var lateFrames = 0
+    private var droppedFrames = 0
     private val sourceGaps = ArrayList<Long>()
     private val arrivalGaps = ArrayList<Long>()
     private val renderGaps = ArrayList<Long>()
+    private val decodeTimes = ArrayList<Long>()
+    private val displayDelays = ArrayList<Long>()
+
+    private val vsync = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (vsyncNs != 0L) {
+                val gap = frameTimeNanos - vsyncNs
+                // Learn the real refresh period; ignore skipped callbacks.
+                if (gap in 8_000_000L..25_000_000L) refreshNs = (refreshNs * 15 + gap) / 16
+            }
+            vsyncNs = frameTimeNanos
+            if (vsyncWanted) Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
 
     init {
+        @Suppress("DEPRECATION")
+        val rate = activity.windowManager.defaultDisplay.refreshRate
+        if (rate in 20f..240f) refreshNs = (1_000_000_000.0 / rate).toLong()
         channel.setMethodCallHandler { call, result ->
             if (call.method == "open") {
                 val width = call.argument<Int>("width") ?: 0
@@ -134,9 +178,11 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         if (!keyFrame || parameters.size != 2) return null
         val (width, height) = dimensions
         val codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        decoder = codec
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1024 * 1024)
+        // Android 9 has no KEY_LOW_LATENCY (API 30). Realtime priority (API 23) is the portable
+        // request; the vendor keys are harmless where unknown.
+        format.setInteger(MediaFormat.KEY_PRIORITY, 0)
         if (frameRate > 0) {
             format.setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
             format.setInteger(MediaFormat.KEY_OPERATING_RATE, frameRate)
@@ -144,24 +190,32 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         format.setInteger("low-latency", 1)
         format.setInteger("vdec-lowlatency", 1)
         for ((type, buffer) in parameters) format.setByteBuffer("csd-${type - 7}", buffer)
-        codec.configure(format, checkNotNull(surface), null, 0)
-        codec.setOnFrameRenderedListener({ _, _, now ->
-            if (decoder !== codec) return@setOnFrameRenderedListener
-            if (started == 0L) started = now
-            if (previousRenderNs != 0L && now > previousRenderNs) renderGaps.add(now - previousRenderNs)
-            previousRenderNs = now
-            rendered++
-            val ms = (now - started) / 1_000_000L
-            if (ms >= 5000) {
-                Log.i("AIWorldVideo", "VIDEO_RATE frames=$rendered interval=${ms}ms decoder=${codec.name}")
-                Log.i("AIWorldVideo", "VIDEO_CADENCE ms p50/p95/p99/max " +
-                    "source=${gaps(sourceGaps)} arrival=${gaps(arrivalGaps)} render=${gaps(renderGaps)} late=$lateFrames")
-                started = now
-                rendered = 0
-                lateFrames = 0
+        codec.setCallback(object : MediaCodec.Callback() {
+            override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
+                if (decoder !== codec) return
+                inputs.addLast(index)
+                feed(codec)
             }
+            override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                if (decoder !== codec) return
+                present(codec, index, info)
+            }
+            override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) {
+                if (decoder !== codec) return
+                Log.w("AIWorldVideo", "Decoder failed, waiting for the next keyframe", error)
+                // Release outside the codec's own callback.
+                handler.post { if (decoder === codec) resetDecoder() }
+            }
+            override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {}
         }, handler)
+        codec.configure(format, checkNotNull(surface), null, 0)
+        codec.setOnFrameRenderedListener({ _, ptsUs, now -> if (decoder === codec) measure(codec, ptsUs, now) }, handler)
+        decoder = codec
         codec.start()
+        if (!vsyncWanted) {
+            vsyncWanted = true
+            Choreographer.getInstance().postFrameCallback(vsync)
+        }
         return codec
     }
 
@@ -178,51 +232,108 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         previousArrivalNs = now
         previousPtsUs = ptsUs
         val codec = decoder ?: configure(bytes) ?: return
-        val until = System.nanoTime() + 500_000_000L
-        var index: Int
-        do {
-            drain(codec)
-            index = codec.dequeueInputBuffer(4_000)
-        } while (index < 0 && System.nanoTime() < until)
-        if (index < 0) {
+        if (waiting.size >= 30) {
+            // Half a second the decoder has not taken: start again from the next keyframe.
             Log.w("AIWorldVideo", "Decoder stalled, waiting for the next keyframe")
             resetDecoder()
             return
         }
-        val input = checkNotNull(codec.getInputBuffer(index))
-        input.clear()
-        input.put(bytes, timestampBytes, size)
-        codec.queueInputBuffer(index, 0, size, ptsUs, 0)
-        drain(codec)
-        handler.postDelayed({ if (decoder === codec) runCatching { drain(codec) } }, 6)
+        arrivals[arrivalAt] = now
+        arrivalPts[arrivalAt] = ptsUs
+        arrivalAt = (arrivalAt + 1) % arrivals.size
+        waiting.addLast(bytes to ptsUs)
+        feed(codec)
     }
 
-    private fun drain(codec: MediaCodec) {
-        val info = MediaCodec.BufferInfo()
-        while (true) {
-            val output = codec.dequeueOutputBuffer(info, 0)
-            if (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
-            if (output < 0) return
-            if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-                codec.releaseOutputBuffer(output, false)
-            } else if (timestampBytes == 0) {
-                codec.releaseOutputBuffer(output, true)
-            } else {
-                val now = System.nanoTime()
-                val ptsNs = info.presentationTimeUs * 1000L
-                val target = ptsNs + clockOffsetNs
-                // Rebase after a long stall instead of replaying the backlog in a burst.
-                if (clockOffsetNs == 0L || target < now - 80_000_000L || target > now + 90_000_000L) {
-                    clockOffsetNs = now + 42_000_000L - ptsNs
-                }
-                val renderAt = ptsNs + clockOffsetNs
-                if (renderAt < now) lateFrames++
-                if (renderAt < now - 16_000_000L) {
-                    codec.releaseOutputBuffer(output, false)
-                } else {
-                    codec.releaseOutputBuffer(output, maxOf(now, renderAt))
-                }
-            }
+    private fun feed(codec: MediaCodec) {
+        while (waiting.isNotEmpty() && inputs.isNotEmpty()) {
+            val (bytes, ptsUs) = waiting.removeFirst()
+            val index = inputs.removeFirst()
+            val size = bytes.size - timestampBytes
+            val input = checkNotNull(codec.getInputBuffer(index))
+            input.clear()
+            input.put(bytes, timestampBytes, size)
+            codec.queueInputBuffer(index, 0, size, ptsUs, 0)
+        }
+    }
+
+    private fun present(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+            codec.releaseOutputBuffer(index, false)
+            return
+        }
+        val now = System.nanoTime()
+        arrivalOf(info.presentationTimeUs)?.let { decodeTimes.add(now - it) }
+        if (timestampBytes == 0) {
+            codec.releaseOutputBuffer(index, true)
+            return
+        }
+        val ptsNs = info.presentationTimeUs * 1000L
+        // How far behind its capture time this frame became ready, on an arbitrary common clock.
+        val ready = now - ptsNs
+        delays[delayCount % delays.size] = ready
+        delayCount++
+        if (offsetNs == Long.MIN_VALUE || ready - offsetNs > 100_000_000L || offsetNs - ready > 150_000_000L) {
+            // First frame, or a long stall: start again rather than replaying a backlog.
+            offsetNs = ready + refreshNs / 2
+            lastSlotNs = 0L
+        } else if (delayCount % 15 == 0 && delayCount >= delays.size / 2) {
+            // Hold just enough delay for nearly every recent frame to be ready on time. Rising
+            // is immediate; falling is gradual so the picture does not visibly speed up.
+            val recent = delays.copyOf(minOf(delayCount, delays.size)).apply { sort() }
+            val target = recent[(recent.size * 95) / 100] + 2_000_000L
+            offsetNs = if (target > offsetNs) target else offsetNs - minOf(offsetNs - target, 1_000_000L)
+        }
+        var slot = snap(ptsNs + offsetNs)
+        val earliest = snap(now + refreshNs / 4)
+        if (slot < earliest) {
+            lateFrames++
+            slot = earliest
+        }
+        if (lastSlotNs != 0L && slot <= lastSlotNs + refreshNs / 2) {
+            // Never let two frames share a refresh: the compositor would keep only one.
+            slot = lastSlotNs + refreshNs
+        }
+        if (slot - (ptsNs + offsetNs) > 3 * refreshNs) {
+            // Too far behind its schedule: skip it so the picture catches up.
+            droppedFrames++
+            codec.releaseOutputBuffer(index, false)
+            return
+        }
+        lastSlotNs = slot
+        // Release a little before the refresh, as the platform's own video players do.
+        codec.releaseOutputBuffer(index, slot - refreshNs * 8 / 10)
+    }
+
+    /** The display refresh closest to [timeNs]. */
+    private fun snap(timeNs: Long): Long {
+        if (vsyncNs == 0L) return timeNs
+        val periods = Math.floorDiv(timeNs - vsyncNs + refreshNs / 2, refreshNs)
+        return vsyncNs + periods * refreshNs
+    }
+
+    private fun arrivalOf(ptsUs: Long): Long? {
+        for (i in arrivals.indices) if (arrivalPts[i] == ptsUs && arrivals[i] != 0L) return arrivals[i]
+        return null
+    }
+
+    private fun measure(codec: MediaCodec, ptsUs: Long, now: Long) {
+        if (started == 0L) started = now
+        if (previousRenderNs != 0L && now > previousRenderNs) renderGaps.add(now - previousRenderNs)
+        previousRenderNs = now
+        arrivalOf(ptsUs)?.let { displayDelays.add(now - it) }
+        rendered++
+        val ms = (now - started) / 1_000_000L
+        if (ms >= 5000) {
+            Log.i("AIWorldVideo", "VIDEO_RATE frames=$rendered interval=${ms}ms decoder=${codec.name} " +
+                "refresh=${refreshNs / 1000}us offset=${(offsetNs.coerceAtLeast(0) / 1000)}us")
+            Log.i("AIWorldVideo", "VIDEO_CADENCE ms p50/p95/p99/max " +
+                "source=${gaps(sourceGaps)} arrival=${gaps(arrivalGaps)} render=${gaps(renderGaps)} " +
+                "decode=${gaps(decodeTimes)} arrival_to_display=${gaps(displayDelays)} late=$lateFrames dropped=$droppedFrames")
+            started = now
+            rendered = 0
+            lateFrames = 0
+            droppedFrames = 0
         }
     }
 
@@ -238,6 +349,8 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
 
     private fun closeDecoder() {
         resetDecoder()
+        vsyncWanted = false
+        Choreographer.getInstance().removeFrameCallback(vsync)
         surface = null
     }
 
@@ -245,16 +358,24 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         val codec = decoder
         decoder = null
         if (codec != null) runCatching { codec.release() }
-        clockOffsetNs = 0L
+        waiting.clear()
+        inputs.clear()
+        offsetNs = Long.MIN_VALUE
+        lastSlotNs = 0L
+        delayCount = 0
+        arrivals.fill(0L)
         previousPtsUs = -1L
         previousArrivalNs = 0L
         previousRenderNs = 0L
         started = 0L
         rendered = 0
         lateFrames = 0
+        droppedFrames = 0
         sourceGaps.clear()
         arrivalGaps.clear()
         renderGaps.clear()
+        decodeTimes.clear()
+        displayDelays.clear()
     }
 
     fun dispose() {
