@@ -168,6 +168,7 @@ final class FlutterFramePipeline {
     final worldMatrices = <String, Object?>{};
     final fingerprints = <String, Object>{};
     final next = <String>{};
+    var baking = 0;
     for (final node in frame.nodes) {
       if (node['visible'] == false) continue;
       final kind = node['kind'];
@@ -188,7 +189,12 @@ final class FlutterFramePipeline {
       }
       final id = _meshId(node);
       final season = _seasoned(node) ? frame.season : null;
-      final retained = retainTransforms && frame.generation != null && kind == 'mesh' &&
+      // A retained mesh is uploaded once where it was authored and moved by its matrix. An instanced
+      // node keeps one copy of its geometry, drawn once per instance with that instance's matrix and
+      // colour, so its creatures and figures moving no longer bake and send it again every scene.
+      // Seasoned colours are applied after the instance's, so those nodes are still baked.
+      final instanced = kind == 'instances';
+      final retained = retainTransforms && frame.generation != null && (kind == 'mesh' || (instanced && season == null)) &&
           node['geometryId'] != null && (node['material'] as Map)['intent'] != 'water';
       final meshState = <String, Object?>{
         'geometryId': node['geometryId'],
@@ -198,8 +204,10 @@ final class FlutterFramePipeline {
           'indices': node['indices'],
         },
         if (!retained) 'world': node['world'],
-        'instanceMatrices': node['instanceMatrices'],
-        'instanceColours': node['instanceColours'],
+        if (!(retained && instanced)) ...{
+          'instanceMatrices': node['instanceMatrices'],
+          'instanceColours': node['instanceColours'],
+        },
         'material': node['material'],
         'visible': node['visible'],
         'kind': kind,
@@ -218,23 +226,33 @@ final class FlutterFramePipeline {
       fingerprints[id] = fingerprint;
       final upload = frame.full || !_sameMeshValue(_fingerprints[id], fingerprint);
       if (retained) {
-        final matrix = node['world'];
-        worldMatrices[id] = matrix;
-        if (upload || !_sameMeshValue(_worldMatrices[id], matrix)) {
-          final model = _numbers(matrix);
-          transforms[id] = {
-            'world': Float32List.fromList(model),
-            'normal': Float32List.fromList(_normalMatrix(model)),
-            'mirrored': _linearDeterminant(model) < 0,
-          };
+        final placement = instanced
+            ? [node['world'], node['instanceMatrices'], node['instanceColours']]
+            : node['world'];
+        if (upload || !_sameMeshValue(_worldMatrices[id], placement)) {
+          final placed = instanced ? _instancePlacements(node) : _placement(_numbers(placement));
+          if (placed == null) {
+            // no instances left to draw: nothing to mount until some come back
+            next.remove(id);
+            fingerprints.remove(id);
+            continue;
+          }
+          transforms[id] = placed;
         }
+        worldMatrices[id] = placement;
       }
       if (!upload) continue;
+      final bakeBegan = timing?.now;
       final mesh = _mesh(
-        kind == 'points' ? _expandPoints(node) : retained ? {...node, 'world': _identity} : node,
+        kind == 'points'
+            ? _expandPoints(node)
+            : retained
+            ? {...node, 'kind': 'mesh', 'world': _identity, 'instanceMatrices': null, 'instanceColours': null}
+            : node,
         id,
         season,
       );
+      if (bakeBegan != null) baking += timing!.now - bakeBegan;
       if (mesh == null) {
         next.remove(id);
         fingerprints.remove(id);
@@ -255,6 +273,11 @@ final class FlutterFramePipeline {
       if (timing != null) {
         final ready = timing.now;
         timing.record('bake', prepared! - began!);
+        // what the bake was: time in the meshes themselves, and how many were sent, and how big
+        // (counts are written as milliseconds so they share the report's format)
+        timing.record('mesh', baking);
+        timing.record('uploads', uploads.length * 1000);
+        timing.record('kfloats', uploads.fold<int>(0, (n, mesh) => n + mesh.vertices.length) ~/ 1000 * 1000);
         timing.record('native', ready - prepared);
       }
     } else {
@@ -273,6 +296,39 @@ final class FlutterFramePipeline {
     _mounted
       ..clear()
       ..addAll(next);
+  }
+
+  /// Where one retained mesh stands: its matrix, the matrix for its normals, and whether it mirrors.
+  static Map<String, Object> _placement(List<double> model) => {
+        'world': Float32List.fromList(model),
+        'normal': Float32List.fromList(_normalMatrix(model)),
+        'mirrored': _linearDeterminant(model) < 0,
+      };
+
+  /// Every instance of a retained instanced node, packed: sixteen numbers of matrix, nine of normal
+  /// matrix, a mirror flag and three of colour for each. Null when it has no instance to draw.
+  static Map<String, Object>? _instancePlacements(Map<String, dynamic> node) {
+    final world = _numbers(node['world']);
+    final matrices = _numbers(node['instanceMatrices']);
+    if (world.length != 16 || matrices.length % 16 != 0) {
+      throw const FormatException('Instance matrices must have 16 elements each');
+    }
+    final count = matrices.length ~/ 16;
+    if (count == 0) return null;
+    final colours = node['instanceColours'] == null ? null : _numbers(node['instanceColours']);
+    if (colours != null && colours.length != count * 3) {
+      throw const FormatException('Instance colours have the wrong length');
+    }
+    final models = Float32List(count * 16), normals = Float32List(count * 9);
+    final mirrors = Float32List(count), tints = Float32List(count * 3)..fillRange(0, count * 3, 1);
+    for (var i = 0; i < count; i++) {
+      final model = _multiply(world, matrices.sublist(i * 16, i * 16 + 16));
+      models.setRange(i * 16, i * 16 + 16, model);
+      normals.setRange(i * 9, i * 9 + 9, _normalMatrix(model));
+      mirrors[i] = _linearDeterminant(model) < 0 ? 1 : 0;
+      if (colours != null) tints.setRange(i * 3, i * 3 + 3, colours.sublist(i * 3, i * 3 + 3));
+    }
+    return {'world': models, 'normal': normals, 'mirrors': mirrors, 'tints': tints};
   }
 
   /// The native mesh's name: the node's own id, which it keeps while nodes

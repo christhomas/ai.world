@@ -44,6 +44,7 @@ uniform mat4 uMvp;
 uniform bool uUseModel;
 uniform mat4 uModel;
 uniform mat3 uModelNormal;
+uniform vec3 uTint;
 uniform float uTime;
 uniform vec3 uAmbient, uSky, uGround, uCameraPos;
 uniform mediump vec3 uLook;
@@ -67,7 +68,7 @@ vec3 lit(vec3 n, vec3 p) {
         }
         light += uPointColours[i].rgb * attenuation * max(dot(n, delta / distance), 0.0);
     }
-    return aColor * light * 0.318309886;
+    return aColor * uTint * light * 0.318309886;
 }
 void main() {
     vec3 p = animate(aPosition, aJoint, aPivot, uTime);
@@ -79,8 +80,8 @@ void main() {
     n = normalize(n);
     vWorld = p;
     vMaterial = aMaterial;
-    vFront = aMaterial > 2.5 ? aColor : lit(n, p);
-    vBack = aMaterial > 2.5 ? aColor : lit(-n, p);
+    vFront = aMaterial > 2.5 ? aColor * uTint : lit(n, p);
+    vBack = aMaterial > 2.5 ? aColor * uTint : lit(-n, p);
     vFog = uFogRange.y > uFogRange.x
         ? smoothstep(uFogRange.x, uFogRange.y, dot(p - uCameraPos, uLook)) : 0.0;
     gl_Position = uMvp * vec4(p, 1.0);

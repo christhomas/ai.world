@@ -79,9 +79,20 @@ class WorldRendererBridge(
                         val transform = MethodCall("meshTransform", raw)
                         val model = transform.argument<FloatArray>("world") ?: error("mesh transform missing")
                         val normal = transform.argument<FloatArray>("normal") ?: error("mesh normals missing")
-                        check(!gles3 && model.size == 16 && normal.size == 9 &&
-                            model.all { it.isFinite() } && normal.all { it.isFinite() }) { "invalid mesh transform" }
-                        MeshTransform(model, normal, transform.argument<Boolean>("mirrored") == true)
+                        // one placement, or (`mirrors`, `tints`) one for each instance of an instanced node
+                        val count = model.size / 16
+                        val mirrors = transform.argument<FloatArray>("mirrors")
+                        val tints = transform.argument<FloatArray>("tints")
+                        check(!gles3 && count >= 1 && model.size == count * 16 && normal.size == count * 9 &&
+                            (mirrors == null || mirrors.size == count) && (tints == null || tints.size == count * 3) &&
+                            (count == 1 || mirrors != null) &&
+                            model.all { it.isFinite() } && normal.all { it.isFinite() } &&
+                            tints?.all { it.isFinite() } != false) { "invalid mesh transform" }
+                        List(count) { i ->
+                            MeshTransform(model.copyOfRange(i * 16, i * 16 + 16), normal.copyOfRange(i * 9, i * 9 + 9),
+                                if (mirrors != null) mirrors[i] != 0f else transform.argument<Boolean>("mirrored") == true,
+                                tints?.copyOfRange(i * 3, i * 3 + 3) ?: MeshTransform.WHITE)
+                        }
                     }
                     renderer.applyScene(call.argument<Number>("generation")?.toLong() ?: error("generation missing"),
                         call.argument<Boolean>("full") ?: error("full missing"),
@@ -176,7 +187,11 @@ private data class Mesh(val vertices: FloatArray, val indices: IntArray,
     val blend: String, val depthWrite: Boolean, val depthTest: Boolean, val doubleSided: Boolean, val backSide: Boolean,
     val renderOrder: Int, val transparent: Boolean)
 private data class GpuPart(val vertex: Int, val index: Int, val count: Int)
-private data class MeshTransform(val world: FloatArray, val normal: FloatArray, val mirrored: Boolean)
+/** Where a retained mesh stands, and the colour it is tinted, once for each instance it draws. */
+private data class MeshTransform(val world: FloatArray, val normal: FloatArray, val mirrored: Boolean,
+    val tint: FloatArray = WHITE) {
+    companion object { val WHITE = floatArrayOf(1f, 1f, 1f) }
+}
 private data class GpuMesh(val parts: List<GpuPart>,
     val castShadow: Boolean, val receiveShadow: Boolean, val opacity: Float, val emissive: FloatArray,
     val blend: String, val depthWrite: Boolean, val depthTest: Boolean, val doubleSided: Boolean, val backSide: Boolean,
@@ -186,20 +201,27 @@ private data class GpuMesh(val parts: List<GpuPart>,
     /** How far from [center] the mesh reaches, in the world, for culling it against the camera. */
     var radius = localRadius
         private set
-    var transform: MeshTransform? = null
+    /** Null for geometry already in the world; otherwise one placement per instance drawn. */
+    var transforms: List<MeshTransform>? = null
         private set
 
-    fun place(transform: MeshTransform?) {
-        this.transform = transform
-        val model = transform?.world
+    fun place(transforms: List<MeshTransform>?) {
+        this.transforms = transforms
+        if (transforms.isNullOrEmpty()) { center = localCenter; radius = localRadius; return }
         val (x, y, z) = localCenter
-        center = if (model == null) localCenter else FloatArray(3) { axis ->
-            model[axis] * x + model[4 + axis] * y + model[8 + axis] * z + model[12 + axis]
+        // each instance's own sphere, then one sphere around all of them
+        val centres = transforms.map { t -> val m = t.world; FloatArray(3) { axis ->
+            m[axis] * x + m[4 + axis] * y + m[8 + axis] * z + m[12 + axis] } }
+        val reaches = transforms.map { t -> val m = t.world; localRadius * maxOf(
+            sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]),
+            sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]),
+            sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10])) }
+        val middle = FloatArray(3) { axis -> centres.sumOf { it[axis].toDouble() }.toFloat() / centres.size }
+        center = middle
+        radius = centres.indices.maxOf { i ->
+            val dx = centres[i][0] - middle[0]; val dy = centres[i][1] - middle[1]; val dz = centres[i][2] - middle[2]
+            sqrt(dx * dx + dy * dy + dz * dz) + reaches[i]
         }
-        radius = if (model == null) localRadius else localRadius * maxOf(
-            sqrt(model[0] * model[0] + model[1] * model[1] + model[2] * model[2]),
-            sqrt(model[4] * model[4] + model[5] * model[5] + model[6] * model[6]),
-            sqrt(model[8] * model[8] + model[9] * model[9] + model[10] * model[10]))
     }
 
     /**
@@ -258,7 +280,7 @@ private class GLWorldRenderer(
     private val surface = Surface(entry.surfaceTexture())
     private val pending = linkedMapOf<String, Mesh>()
     private val gpu = linkedMapOf<String, GpuMesh>()
-    private val meshTransforms = mutableMapOf<String, MeshTransform>()
+    private val meshTransforms = mutableMapOf<String, List<MeshTransform>>()
     private var viewportWidth = width
     private var viewportHeight = height
     private var reportAt = 0L
@@ -360,7 +382,7 @@ private class GLWorldRenderer(
 
     /** One turn on the GL thread: no draw can observe a partially applied generation. */
     fun applyScene(generation: Long, full: Boolean, meshIds: List<String>, updates: Map<String, Mesh>,
-        transforms: Map<String, MeshTransform>,
+        transforms: Map<String, List<MeshTransform>>,
         removed: List<String>, globals: () -> Unit, reply: (Result<Unit>) -> Unit) {
         if (!running || !handler.post {
             val outcome = runCatching {
@@ -751,8 +773,22 @@ private class GLWorldRenderer(
         val useModelLocation = if (gles3) -1 else GLES30.glGetUniformLocation(activeProgram, "uUseModel")
         val modelLocation = if (gles3) -1 else GLES30.glGetUniformLocation(activeProgram, "uModel")
         val normalLocation = if (gles3) -1 else GLES30.glGetUniformLocation(activeProgram, "uModelNormal")
+        val tintLocation = if (gles3) -1 else GLES30.glGetUniformLocation(activeProgram, "uTint")
         var previousTransform: MeshTransform? = null
         var firstModel = true
+        // a placement, as the legacy shader takes it: null is geometry already in the world
+        fun placeModel(transform: MeshTransform?) {
+            if (!firstModel && transform === previousTransform) return
+            GLES30.glUniform1i(useModelLocation, if (transform == null) 0 else 1)
+            if (transform != null) {
+                GLES30.glUniformMatrix4fv(modelLocation, 1, false, transform.world, 0)
+                GLES30.glUniformMatrix3fv(normalLocation, 1, false, transform.normal, 0)
+            }
+            GLES30.glUniform3fv(tintLocation, 1, transform?.tint ?: MeshTransform.WHITE, 0)
+            GLES30.glFrontFace(if (transform?.mirrored == true) GLES30.GL_CW else GLES30.GL_CCW)
+            previousTransform = transform
+            firstModel = false
+        }
         ordered.forEach { mesh ->
             if (shadow && !mesh.castShadow) return@forEach
             if (shadow) {
@@ -762,19 +798,6 @@ private class GLWorldRenderer(
                 }
             }
             if (!shadow) {
-                if (!gles3) {
-                    val transform = mesh.transform
-                    if (firstModel || transform !== previousTransform) {
-                        GLES30.glUniform1i(useModelLocation, if (transform == null) 0 else 1)
-                        if (transform != null) {
-                            GLES30.glUniformMatrix4fv(modelLocation, 1, false, transform.world, 0)
-                            GLES30.glUniformMatrix3fv(normalLocation, 1, false, transform.normal, 0)
-                        }
-                        GLES30.glFrontFace(if (transform?.mirrored == true) GLES30.GL_CW else GLES30.GL_CCW)
-                        previousTransform = transform
-                        firstModel = false
-                    }
-                }
                 GLES30.glDepthMask(mesh.depthWrite)
                 if (mesh.depthTest) GLES30.glEnable(GLES30.GL_DEPTH_TEST) else GLES30.glDisable(GLES30.GL_DEPTH_TEST)
                 if (mesh.doubleSided) GLES30.glDisable(GLES30.GL_CULL_FACE) else {
@@ -807,7 +830,15 @@ private class GLWorldRenderer(
                 attribute(activeProgram, "aPivot", 3, stride, 11 * 4)
                 attribute(activeProgram, "aFlow", 1, stride, 14 * 4)
                 attribute(activeProgram, "aSea", 1, stride, 15 * 4)
-                GLES30.glDrawElements(GLES30.GL_TRIANGLES, part.count, if (gles3) GLES30.GL_UNSIGNED_INT else GLES30.GL_UNSIGNED_SHORT, 0)
+                val placements = if (shadow || gles3) null else mesh.transforms
+                if (placements.isNullOrEmpty()) {
+                    if (!shadow && !gles3) placeModel(null)
+                    GLES30.glDrawElements(GLES30.GL_TRIANGLES, part.count, if (gles3) GLES30.GL_UNSIGNED_INT else GLES30.GL_UNSIGNED_SHORT, 0)
+                } else for (placement in placements) {
+                    // a retained instanced node draws its one copy of the geometry once per instance
+                    placeModel(placement)
+                    GLES30.glDrawElements(GLES30.GL_TRIANGLES, part.count, GLES30.GL_UNSIGNED_SHORT, 0)
+                }
             }
         }
         if (!shadow) { GLES30.glDepthMask(true); GLES30.glDisable(GLES30.GL_BLEND); GLES30.glEnable(GLES30.GL_DEPTH_TEST) }
