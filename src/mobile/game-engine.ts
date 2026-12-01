@@ -277,7 +277,7 @@ export function create(session: string, optionsText: string, worldLink?: WorldLi
           if (host || request.payload.mode !== (options.server ? 'remote' : 'local') || request.payload.world !== options.slot) {
             throw new Error('This engine opens one game, in the slot and the world it was created for');
           }
-          host = headlessGame({ viewport: options.viewport, clock: engineClock, now: () => engineClock.now(),
+          host = headlessGame({ viewport: options.viewport, coast: options.coast, clock: engineClock, now: () => engineClock.now(),
             random: Math.random, name: options.name, vault: world,
             jobs: jobs ?? undefined,
             server: options.server ? { url: options.server, link: worldLink ?? parcels.connect } : undefined });

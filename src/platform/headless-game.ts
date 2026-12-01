@@ -46,6 +46,11 @@ import type {
 export interface HeadlessOptions {
   /** The picture the camera frames, in logical pixels. */
   viewport: Viewport;
+  /**
+   * Whether the app draws the coast's waves. A legacy renderer draws flat water and is sent no
+   * coast samples, so measuring the shore for it every few hundred milliseconds is wasted work.
+   */
+  coast?: boolean;
   /** Timers for the private world, the jobs and the delivery of their replies. */
   clock: HostClock;
   /** A monotonic clock in milliseconds, for the jobs. */
@@ -480,7 +485,11 @@ export function headlessGame(options: HeadlessOptions): HeadlessGame {
   const alone = worldInProcess(timedClock(clock, 'world', jobTimes, real), () => options.vault ?? new Forgetful());
   const platform: GamePlatform = {
     asks: { server: false, at: undefined, time: null, freeCamera: false, ...options.asks },
-    rig: () => createSceneRig(rigHost, false, recording),
+    rig: () => {
+      const rig = createSceneRig(rigHost, false, recording);
+      if (options.coast === false) rig.seaAround = () => {};
+      return rig;
+    },
     viewport: () => viewport,
     input: () => input,
     touch: () => ({ dispose() {} }),
