@@ -38,12 +38,14 @@ void main() {
     });
     final address = 'ws://127.0.0.1:${server.port}/video';
 
-    Future<void> wait() => tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 300)));
-    Future<void> settle(bool Function() done) => tester.runAsync(() async {
-      for (var i = 0; i < 100 && !done(); i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+    // The widget's socket callbacks land in the test's fake zone, so each real wait is followed by a pump.
+    Future<void> settle(bool Function() done, {int steps = 100}) async {
+      for (var i = 0; i < steps && !done(); i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.pump();
       }
-    });
+    }
+    Future<void> wait() => settle(() => false, steps: 15);
 
     await tester.pumpWidget(MaterialApp(home: TvVideo(key: const ValueKey('first'), address: address, token: 't')));
     await wait();
