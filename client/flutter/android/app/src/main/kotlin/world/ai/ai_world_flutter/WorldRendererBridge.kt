@@ -287,8 +287,21 @@ private class GLWorldRenderer(
     private var lastSwappedGeneration = 0L
     private var lastSceneSwapAt = 0L
     private val uploadTimes = mutableListOf<Long>()
+    private val issueTimes = mutableListOf<Long>()
+    private val swapTimes = mutableListOf<Long>()
     private val drawTimes = mutableListOf<Long>()
     private var program = 0
+    /**
+     * Uniform and attribute locations, asked of the driver once per program. Each ask is a call
+     * through JNI into the driver; asked for every mesh and every part they were a large share of
+     * the GL thread's time on the TV, whose GPU had long finished by the swap.
+     */
+    private val uniformLocations = HashMap<Int, HashMap<String, Int>>()
+    private val attributeLocations = HashMap<Int, HashMap<String, Int>>()
+    private fun uniformAt(program: Int, name: String): Int =
+        uniformLocations.getOrPut(program) { HashMap() }.getOrPut(name) { GLES30.glGetUniformLocation(program, name) }
+    private fun attributeAt(program: Int, name: String): Int =
+        attributeLocations.getOrPut(program) { HashMap() }.getOrPut(name) { GLES30.glGetAttribLocation(program, name) }
     private var shadowProgram = 0
     private var shadowTexture = 0
     private var coastTexture = 0
@@ -554,6 +567,7 @@ private class GLWorldRenderer(
         check(EGL14.eglMakeCurrent(display, eglSurface, eglSurface, context)) { "Could not bind GLES surface" }
         // src/render/scene.ts leaves WebGLRenderer at sRGB output and NoToneMapping. This plain
         // target takes the shader's sRGB values; blending happens after that encode, as on the web.
+        uniformLocations.clear(); attributeLocations.clear()
         program = if (gles3) link(VERTEX_SHADER, FRAGMENT_SHADER) else link(legacyVertexShader(ANIMATION), LEGACY_FRAGMENT_SHADER)
         if (gles3) {
             shadowProgram = link(SHADOW_VERTEX_SHADER, SHADOW_FRAGMENT_SHADER)
@@ -655,28 +669,28 @@ private class GLWorldRenderer(
         GLES30.glUseProgram(program)
         uniformMatrix(program, "uMvp", matrices.first)
         uniformMatrix(program, "uLightMvp", matrices.second)
-        GLES30.glUniform3fv(GLES30.glGetUniformLocation(program, "uHero"), 1, hero, 0)
-        GLES30.glUniform3fv(GLES30.glGetUniformLocation(program, "uLook"), 1, matrices.third, 0)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uCutOn"), cutOn)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uTime"), now)
-        GLES30.glUniform3fv(GLES30.glGetUniformLocation(program, "uAmbient"), 1, ambientLight, 0)
-        GLES30.glUniform3fv(GLES30.glGetUniformLocation(program, "uSky"), 1, skyLight, 0)
-        GLES30.glUniform3fv(GLES30.glGetUniformLocation(program, "uGround"), 1, groundLight, 0)
-        GLES30.glUniform4fv(GLES30.glGetUniformLocation(program, "uSunDirections[0]"), DIRECTIONAL_LIGHTS, sunDirections, 0)
-        GLES30.glUniform4fv(GLES30.glGetUniformLocation(program, "uSunColours[0]"), DIRECTIONAL_LIGHTS, sunColours, 0)
+        GLES30.glUniform3fv(uniformAt(program, "uHero"), 1, hero, 0)
+        GLES30.glUniform3fv(uniformAt(program, "uLook"), 1, matrices.third, 0)
+        GLES30.glUniform1f(uniformAt(program, "uCutOn"), cutOn)
+        GLES30.glUniform1f(uniformAt(program, "uTime"), now)
+        GLES30.glUniform3fv(uniformAt(program, "uAmbient"), 1, ambientLight, 0)
+        GLES30.glUniform3fv(uniformAt(program, "uSky"), 1, skyLight, 0)
+        GLES30.glUniform3fv(uniformAt(program, "uGround"), 1, groundLight, 0)
+        GLES30.glUniform4fv(uniformAt(program, "uSunDirections[0]"), DIRECTIONAL_LIGHTS, sunDirections, 0)
+        GLES30.glUniform4fv(uniformAt(program, "uSunColours[0]"), DIRECTIONAL_LIGHTS, sunColours, 0)
         val pointCount = if (gles3) 16 else 4
-        GLES30.glUniform4fv(GLES30.glGetUniformLocation(program, "uPointPositions[0]"), pointCount, pointPositions, 0)
-        GLES30.glUniform4fv(GLES30.glGetUniformLocation(program, "uPointColours[0]"), pointCount, pointColours, 0)
-        GLES30.glUniform3fv(GLES30.glGetUniformLocation(program, "uCameraPos"), 1, sceneWorld?.copyOfRange(12, 15) ?: floatArrayOf(0f, 0f, 0f), 0)
-        GLES30.glUniform3fv(GLES30.glGetUniformLocation(program, "uFogColour"), 1, fogColour, 0)
-        GLES30.glUniform2fv(GLES30.glGetUniformLocation(program, "uFogRange"), 1, fogRange, 0)
+        GLES30.glUniform4fv(uniformAt(program, "uPointPositions[0]"), pointCount, pointPositions, 0)
+        GLES30.glUniform4fv(uniformAt(program, "uPointColours[0]"), pointCount, pointColours, 0)
+        GLES30.glUniform3fv(uniformAt(program, "uCameraPos"), 1, sceneWorld?.copyOfRange(12, 15) ?: floatArrayOf(0f, 0f, 0f), 0)
+        GLES30.glUniform3fv(uniformAt(program, "uFogColour"), 1, fogColour, 0)
+        GLES30.glUniform2fv(uniformAt(program, "uFogRange"), 1, fogRange, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowTexture)
-        GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uShadow"), 0)
+        GLES30.glUniform1i(uniformAt(program, "uShadow"), 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, coastTexture)
-        GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uCoast"), 1)
-        GLES30.glUniform4fv(GLES30.glGetUniformLocation(program, "uCoastArea"), 1, coastArea, 0)
+        GLES30.glUniform1i(uniformAt(program, "uCoast"), 1)
+        GLES30.glUniform4fv(uniformAt(program, "uCoastArea"), 1, coastArea, 0)
         drawMeshes(program, false, matrices.first)
         if (armed.isNotEmpty()) {
             val shot = runCatching { readBack() }
@@ -684,16 +698,18 @@ private class GLWorldRenderer(
             for (reply in armed) if (snapshots.remove(reply)) reply(shot)
             armed.clear()
         }
+        // the draw is the calls this thread makes, then the swap, which waits for the GPU to finish
+        val issued = if (timing) System.nanoTime() else 0L
         val swapped = EGL14.eglSwapBuffers(display, eglSurface)
         changed = !swapped
-        if (timing && swapped && gpu.isNotEmpty()) recordDraw(began, uploaded, uploads)
+        if (timing && swapped && gpu.isNotEmpty()) recordDraw(began, uploaded, issued, uploads)
         handler.postDelayed(::drawLoop, 16)
     }
 
     private var drawnMeshes = 0
     private var offeredMeshes = 0
 
-    private fun recordDraw(began: Long, uploaded: Long, uploads: Boolean) {
+    private fun recordDraw(began: Long, uploaded: Long, issued: Long, uploads: Boolean) {
         val done = System.nanoTime()
         val generation = sceneGeneration.last
         if (generation > lastSwappedGeneration) {
@@ -706,6 +722,8 @@ private class GLWorldRenderer(
         if (reportAt == 0L) reportAt = began
         if (uploads) uploadTimes.add(uploaded - began)
         drawTimes.add(done - uploaded)
+        issueTimes.add(issued - uploaded)
+        swapTimes.add(done - issued)
         val ms = (done - reportAt) / 1_000_000L
         if (ms < 5000) return
         fun summary(times: MutableList<Long>): String {
@@ -716,10 +734,12 @@ private class GLWorldRenderer(
             return "${times.size}x/${median}ms/${p95}ms"
         }
         android.util.Log.i("AIWorldRenderer",
-            "TV_PIPELINE gl ${viewportWidth}x${viewportHeight} ${ms}ms draw=${summary(drawTimes)} upload=${summary(uploadTimes)} meshes=$drawnMeshes/$offeredMeshes")
+            "TV_PIPELINE gl ${viewportWidth}x${viewportHeight} ${ms}ms draw=${summary(drawTimes)} issue=${summary(issueTimes)} swap=${summary(swapTimes)} upload=${summary(uploadTimes)} meshes=$drawnMeshes/$offeredMeshes")
         reportAt = done
         drawTimes.clear()
         uploadTimes.clear()
+        issueTimes.clear()
+        swapTimes.clear()
     }
 
     /**
@@ -753,7 +773,7 @@ private class GLWorldRenderer(
         GLES30.glClear(GLES30.GL_DEPTH_BUFFER_BIT)
         GLES30.glUseProgram(shadowProgram)
         uniformMatrix(shadowProgram, "uMvp", lightMvp)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(shadowProgram, "uTime"), time)
+        GLES30.glUniform1f(uniformAt(shadowProgram, "uTime"), time)
         drawMeshes(shadowProgram, true, null)
     }
 
@@ -770,12 +790,33 @@ private class GLWorldRenderer(
                 val distance = dx * dx + dy * dy + dz * dz
                 if (mesh.transparent) -distance else distance
             })
-        val useModelLocation = if (gles3) -1 else GLES30.glGetUniformLocation(activeProgram, "uUseModel")
-        val modelLocation = if (gles3) -1 else GLES30.glGetUniformLocation(activeProgram, "uModel")
-        val normalLocation = if (gles3) -1 else GLES30.glGetUniformLocation(activeProgram, "uModelNormal")
-        val tintLocation = if (gles3) -1 else GLES30.glGetUniformLocation(activeProgram, "uTint")
+        val useModelLocation = if (gles3) -1 else uniformAt(activeProgram, "uUseModel")
+        val modelLocation = if (gles3) -1 else uniformAt(activeProgram, "uModel")
+        val normalLocation = if (gles3) -1 else uniformAt(activeProgram, "uModelNormal")
+        val tintLocation = if (gles3) -1 else uniformAt(activeProgram, "uTint")
         var previousTransform: MeshTransform? = null
         var firstModel = true
+        // the state the last mesh left, so a mesh that wants the same costs no call
+        var depthWrite: Boolean? = null; var depthTest: Boolean? = null; var cull = -1; var blend: String? = null
+        var opacity = Float.NaN; var receive = Float.NaN; var doubleSided = Float.NaN; var emissive: FloatArray? = null
+        fun cullFor(mesh: GpuMesh) {
+            val wanted = if (mesh.doubleSided) 0 else if (mesh.backSide) 2 else 1
+            if (wanted == cull) return
+            if (wanted == 0) GLES30.glDisable(GLES30.GL_CULL_FACE) else {
+                if (cull <= 0) GLES30.glEnable(GLES30.GL_CULL_FACE)
+                GLES30.glCullFace(if (wanted == 2) GLES30.GL_FRONT else GLES30.GL_BACK)
+            }
+            cull = wanted
+        }
+        val opacityLocation = uniformAt(activeProgram, "uOpacity")
+        val emissiveLocation = uniformAt(activeProgram, "uEmissive")
+        val receiveLocation = uniformAt(activeProgram, "uReceiveShadow")
+        val doubleSidedLocation = uniformAt(activeProgram, "uDoubleSided")
+        // the vertex layout's attributes, enabled once for the whole pass
+        val layout = intArrayOf(attributeAt(activeProgram, "aPosition"), attributeAt(activeProgram, "aNormal"),
+            attributeAt(activeProgram, "aColor"), attributeAt(activeProgram, "aMaterial"), attributeAt(activeProgram, "aJoint"),
+            attributeAt(activeProgram, "aPivot"), attributeAt(activeProgram, "aFlow"), attributeAt(activeProgram, "aSea"))
+        for (location in layout) if (location >= 0) GLES30.glEnableVertexAttribArray(location)
         // a placement, as the legacy shader takes it: null is geometry already in the world
         fun placeModel(transform: MeshTransform?) {
             if (!firstModel && transform === previousTransform) return
@@ -791,20 +832,15 @@ private class GLWorldRenderer(
         }
         ordered.forEach { mesh ->
             if (shadow && !mesh.castShadow) return@forEach
-            if (shadow) {
-                if (mesh.doubleSided) GLES30.glDisable(GLES30.GL_CULL_FACE) else {
-                    GLES30.glEnable(GLES30.GL_CULL_FACE)
-                    GLES30.glCullFace(if (mesh.backSide) GLES30.GL_FRONT else GLES30.GL_BACK)
-                }
-            }
+            cullFor(mesh)
             if (!shadow) {
-                GLES30.glDepthMask(mesh.depthWrite)
-                if (mesh.depthTest) GLES30.glEnable(GLES30.GL_DEPTH_TEST) else GLES30.glDisable(GLES30.GL_DEPTH_TEST)
-                if (mesh.doubleSided) GLES30.glDisable(GLES30.GL_CULL_FACE) else {
-                    GLES30.glEnable(GLES30.GL_CULL_FACE)
-                    GLES30.glCullFace(if (mesh.backSide) GLES30.GL_FRONT else GLES30.GL_BACK)
+                if (depthWrite != mesh.depthWrite) { GLES30.glDepthMask(mesh.depthWrite); depthWrite = mesh.depthWrite }
+                if (depthTest != mesh.depthTest) {
+                    if (mesh.depthTest) GLES30.glEnable(GLES30.GL_DEPTH_TEST) else GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+                    depthTest = mesh.depthTest
                 }
-                if (mesh.blend == "opaque") GLES30.glDisable(GLES30.GL_BLEND) else {
+                if (blend == mesh.blend) Unit else if (mesh.blend == "opaque") { GLES30.glDisable(GLES30.GL_BLEND); blend = mesh.blend } else {
+                    blend = mesh.blend
                     GLES30.glEnable(GLES30.GL_BLEND)
                     // colour as three.js blends it; alpha as Metal does, so the world stays opaque
                     // where water and glass are drawn and Flutter does not show the app through them
@@ -812,24 +848,22 @@ private class GLWorldRenderer(
                         if (mesh.blend == "additive") GLES30.GL_ONE else GLES30.GL_ONE_MINUS_SRC_ALPHA,
                         GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
                 }
-                GLES30.glUniform1f(GLES30.glGetUniformLocation(activeProgram, "uOpacity"), mesh.opacity)
-                GLES30.glUniform3fv(GLES30.glGetUniformLocation(activeProgram, "uEmissive"), 1, mesh.emissive, 0)
-                GLES30.glUniform1f(GLES30.glGetUniformLocation(activeProgram, "uReceiveShadow"),
-                    if (mesh.receiveShadow && sunCastsShadow) 1f else 0f)
-                GLES30.glUniform1f(GLES30.glGetUniformLocation(activeProgram, "uDoubleSided"), if (mesh.doubleSided) 1f else 0f)
+                if (opacity != mesh.opacity) { GLES30.glUniform1f(opacityLocation, mesh.opacity); opacity = mesh.opacity }
+                if (emissive == null || !emissive.contentEquals(mesh.emissive)) {
+                    GLES30.glUniform3fv(emissiveLocation, 1, mesh.emissive, 0); emissive = mesh.emissive
+                }
+                val receives = if (mesh.receiveShadow && sunCastsShadow) 1f else 0f
+                if (receive != receives) { GLES30.glUniform1f(receiveLocation, receives); receive = receives }
+                val sided = if (mesh.doubleSided) 1f else 0f
+                if (doubleSided != sided) { GLES30.glUniform1f(doubleSidedLocation, sided); doubleSided = sided }
             }
             mesh.parts.forEach { part ->
                 GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, part.vertex)
                 GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, part.index)
                 val stride = 16 * 4
-                attribute(activeProgram, "aPosition", 3, stride, 0)
-                attribute(activeProgram, "aNormal", 3, stride, 3 * 4)
-                attribute(activeProgram, "aColor", 3, stride, 6 * 4)
-                attribute(activeProgram, "aMaterial", 1, stride, 9 * 4)
-                attribute(activeProgram, "aJoint", 1, stride, 10 * 4)
-                attribute(activeProgram, "aPivot", 3, stride, 11 * 4)
-                attribute(activeProgram, "aFlow", 1, stride, 14 * 4)
-                attribute(activeProgram, "aSea", 1, stride, 15 * 4)
+                for (i in layout.indices) {
+                    if (layout[i] >= 0) GLES30.glVertexAttribPointer(layout[i], LAYOUT_SIZES[i], GLES30.GL_FLOAT, false, stride, LAYOUT_OFFSETS[i])
+                }
                 val placements = if (shadow || gles3) null else mesh.transforms
                 if (placements.isNullOrEmpty()) {
                     if (!shadow && !gles3) placeModel(null)
@@ -847,11 +881,10 @@ private class GLWorldRenderer(
         GLES30.glCullFace(GLES30.GL_BACK)
     }
 
-    private fun attribute(activeProgram: Int, name: String, size: Int, stride: Int, offset: Int) {
-        val location = GLES30.glGetAttribLocation(activeProgram, name)
-        if (location < 0) return
-        GLES30.glEnableVertexAttribArray(location)
-        GLES30.glVertexAttribPointer(location, size, GLES30.GL_FLOAT, false, stride, offset)
+    private companion object {
+        /** The vertex layout: position, normal, colour, material, joint, pivot, flow, sea; sixteen floats. */
+        val LAYOUT_SIZES = intArrayOf(3, 3, 3, 1, 1, 3, 1, 1)
+        val LAYOUT_OFFSETS = intArrayOf(0, 3 * 4, 6 * 4, 9 * 4, 10 * 4, 11 * 4, 14 * 4, 15 * 4)
     }
 
     private fun matrices(): Triple<FloatArray, FloatArray, FloatArray> {
@@ -924,6 +957,7 @@ private class GLWorldRenderer(
         if (hasDisplay && hasContext) EGL14.eglDestroyContext(display, context)
         if (hasDisplay) EGL14.eglTerminate(display)
         gpu.clear()
+        uniformLocations.clear(); attributeLocations.clear()
         program = 0; shadowProgram = 0; shadowTexture = 0; shadowFrameBuffer = 0; coastTexture = 0
         display = EGL14.EGL_NO_DISPLAY; context = EGL14.EGL_NO_CONTEXT; eglSurface = EGL14.EGL_NO_SURFACE
     }
@@ -958,7 +992,7 @@ private class GLWorldRenderer(
             if (!complete && linked != 0) GLES30.glDeleteProgram(linked)
         }
     }
-    private fun uniformMatrix(program: Int, name: String, matrix: FloatArray) = GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(program, name), 1, false, matrix, 0)
+    private fun uniformMatrix(program: Int, name: String, matrix: FloatArray) = GLES30.glUniformMatrix4fv(uniformAt(program, name), 1, false, matrix, 0)
 }
 
 private const val STARTUP_TIMEOUT_MS = 5_000L
