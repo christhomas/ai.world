@@ -12,7 +12,7 @@ import { joinNamed } from './named-world';
 import type { WorldInvite } from '../../server/protocol';
 import type { WorldKind } from '../world/countries';
 import type { Vault } from '../../server/vault';
-import { ScenePackets, plainArrays, type PackInstanceMatrices } from './scene-packet';
+import { ScenePackets, plainArrays, type PackArray, type PackInstanceMatrices } from './scene-packet';
 import { Portraits } from './portraits';
 import { ParcelLink } from './parcel-link';
 import { MapModels } from './map-model';
@@ -145,12 +145,12 @@ const json = (value: unknown): Json => JSON.parse(JSON.stringify(value, plainArr
  * - `dispose` saves nothing more and lets everything go.
  */
 export function create(session: string, optionsText: string, worldLink?: WorldLinkFactory,
-  packInstances?: PackInstanceMatrices):
+  packInstances?: PackInstanceMatrices, packArray?: PackArray):
     { request(text: string): string; deliverJobs(text: string): void } {
   const options = optionsFrom(optionsText);
   const gate = new RequestGate(session);
   const store = savedInMemory();
-  const packets = new ScenePackets(undefined, undefined, packInstances);
+  const packets = new ScenePackets(undefined, undefined, packInstances, packArray);
   const portraits = new Portraits();
   const parcels = new ParcelLink();
   const world = new KeptWorld(options.world);

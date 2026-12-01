@@ -48,7 +48,7 @@ final class SceneGeometryCache {
           if (versioned && geometries.containsKey(entry.key)) {
             throw SceneResyncRequired('Scene geometry ${entry.key} was redefined');
           }
-          geometries[entry.key as String] = Map<String, dynamic>.from(entry.value as Map);
+          geometries[entry.key as String] = _unpackGeometry(Map<String, dynamic>.from(entry.value as Map));
         }
       }
       final released = ((json['released'] as List?) ?? const []).cast<String>().toSet();
@@ -138,6 +138,47 @@ final class SceneGeometryCache {
       throw const SceneResyncRequired('Invalid stable scene node id');
     }
     return part == null ? '$id' : '$id.$part';
+  }
+
+  /// Geometry a host sent packed (`geometryEncoding: packed`): each attribute's values and the
+  /// indices as `f32le:`, `u16le:` or `u32le:` and base64 bytes, rather than JSON numbers to parse.
+  static Map<String, dynamic> _unpackGeometry(Map<String, dynamic> geometry) {
+    final attributes = geometry['attributes'];
+    if (attributes is Map) {
+      geometry['attributes'] = attributes.map((name, raw) {
+        final attribute = Map<String, dynamic>.from(raw as Map);
+        final values = attribute['values'];
+        if (values is String) attribute['values'] = _unpackArray(values);
+        return MapEntry(name as String, attribute);
+      });
+    }
+    final indices = geometry['indices'];
+    if (indices is String) geometry['indices'] = _unpackArray(indices);
+    return geometry;
+  }
+
+  static List<num> _unpackArray(String packed) {
+    final colon = packed.indexOf(':');
+    final type = colon < 0 ? '' : packed.substring(0, colon);
+    final size = switch (type) { 'f32le' => 4, 'u32le' => 4, 'u16le' => 2, _ => 0 };
+    if (size == 0) throw SceneResyncRequired('Unknown packed geometry type $type');
+    final bytes = base64Decode(packed.substring(colon + 1));
+    if (bytes.lengthInBytes % size != 0) throw const SceneResyncRequired('Invalid packed geometry');
+    final length = bytes.lengthInBytes ~/ size;
+    // base64Decode gives a fresh, aligned buffer; a view of it is the array without copying
+    if (Endian.host == Endian.little && bytes.offsetInBytes % size == 0) {
+      return switch (type) {
+        'f32le' => bytes.buffer.asFloat32List(bytes.offsetInBytes, length),
+        'u32le' => bytes.buffer.asUint32List(bytes.offsetInBytes, length),
+        _ => bytes.buffer.asUint16List(bytes.offsetInBytes, length),
+      };
+    }
+    final data = ByteData.sublistView(bytes);
+    return switch (type) {
+      'f32le' => Float32List.fromList([for (var i = 0; i < length; i++) data.getFloat32(i * 4, Endian.little)]),
+      'u32le' => Uint32List.fromList([for (var i = 0; i < length; i++) data.getUint32(i * 4, Endian.little)]),
+      _ => Uint16List.fromList([for (var i = 0; i < length; i++) data.getUint16(i * 2, Endian.little)]),
+    };
   }
 
   static Map<String, dynamic> _unpackInstances(Map<String, dynamic> node) {

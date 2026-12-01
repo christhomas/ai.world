@@ -16,6 +16,17 @@ function packInstanceMatrices(matrices) {
   return 'f32le:' + (littleEndian ? bytes : Buffer.from(bytes).swap32()).toString('base64');
 }
 
+/** Geometry for an app that asked for it packed: element type, little-endian bytes, base64. */
+function packArray(values) {
+  // the arrays come from the engine's own context, where instanceof this context's types is false
+  const type = { '[object Float32Array]': 'f32le', '[object Uint32Array]': 'u32le',
+    '[object Uint16Array]': 'u16le' }[Object.prototype.toString.call(values)];
+  if (!type) throw new Error('Only float32, uint16 and uint32 geometry is packed');
+  let bytes = Buffer.from(values.buffer, values.byteOffset, values.byteLength);
+  if (!littleEndian) bytes = values.BYTES_PER_ELEMENT === 2 ? Buffer.from(bytes).swap16() : Buffer.from(bytes).swap32();
+  return `${type}:${bytes.toString('base64')}`;
+}
+
 /** The development host may own one explicitly configured world link on the simulation worker. */
 function worldLink(address, events) {
   const socket = new WebSocket(address, { maxPayload: MAX_WORLD_PARCEL, followRedirects: false });
@@ -55,7 +66,7 @@ if (!isMainThread) {
   let opened = false;
   parentPort.on('message', (text) => {
     if (!opened) {
-      const { session, options, instanceMatrixEncoding } = JSON.parse(text);
+      const { session, options, instanceMatrixEncoding, geometryEncoding } = JSON.parse(text);
       if (typeof session !== 'string' || !session.length || session.length > 256 || !options || typeof options !== 'object') {
         throw new Error('Invalid game handshake');
       }
@@ -65,7 +76,8 @@ if (!isMainThread) {
         sandbox.worldLink = (address, events) => address === hostedWorld ? worldLink(address, events) : null;
       }
       if (instanceMatrixEncoding === 'f32le') sandbox.packInstances = packInstanceMatrices;
-      run('globalThis.engine = AiWorldGameEngine.create(session, options, globalThis.worldLink, globalThis.packInstances)');
+      if (geometryEncoding === 'packed') sandbox.packArray = packArray;
+      run('globalThis.engine = AiWorldGameEngine.create(session, options, globalThis.worldLink, globalThis.packInstances, globalThis.packArray)');
       opened = true;
       parentPort.postMessage(JSON.stringify({ version: 1, sourceSha }));
       return;

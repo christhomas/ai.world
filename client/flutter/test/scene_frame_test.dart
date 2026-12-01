@@ -114,6 +114,47 @@ void main() {
     expect(cache.needsResync, isTrue);
   });
 
+  test('hosted packed geometry arrives as typed arrays', () {
+    const identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    String floats(List<double> values) {
+      final bytes = ByteData(values.length * 4);
+      for (var i = 0; i < values.length; i++) {
+        bytes.setFloat32(i * 4, values[i], Endian.little);
+      }
+      return 'f32le:${base64Encode(bytes.buffer.asUint8List())}';
+    }
+    String shorts(List<int> values) {
+      final bytes = ByteData(values.length * 2);
+      for (var i = 0; i < values.length; i++) {
+        bytes.setUint16(i * 2, values[i], Endian.little);
+      }
+      return 'u16le:${base64Encode(bytes.buffer.asUint8List())}';
+    }
+    final frame = SceneFrame.fromJson({
+      'version': 1, 'full': true, 'generation': 1, 'order': ['1'], 'changes': <Object>[],
+      'removed': <String>[], 'released': <String>[],
+      'frame': {'camera': {'orthographic': true, 'projection': identity, 'world': identity}, 'nodes': [{
+        'id': 1, 'parent': null, 'kind': 'mesh', 'visible': true, 'world': identity, 'geometryId': 'g1',
+        'material': {'intent': 'lit'},
+      }]},
+      'geometries': {'g1': {'attributes': {
+        'position': {'size': 3, 'values': floats([0, 0, 0, 1.5, 0, 0, 0, 1, 0])},
+      }, 'indices': shorts([0, 1, 2])}},
+    }, geometryCache: SceneGeometryCache());
+    final node = frame.nodes.single;
+    final values = (node['attributes'] as Map)['position']['values'];
+    expect(values, isA<Float32List>());
+    expect(values, [0, 0, 0, 1.5, 0, 0, 0, 1, 0]);
+    expect(node['indices'], isA<Uint16List>());
+    expect(node['indices'], [0, 1, 2]);
+    expect(() => SceneFrame.fromJson({
+      'version': 1, 'full': true, 'generation': 2, 'order': <String>[], 'changes': <Object>[],
+      'removed': <String>[], 'released': <String>[],
+      'frame': {'camera': {'orthographic': true, 'projection': identity, 'world': identity}, 'nodes': <Object>[]},
+      'geometries': {'g2': {'attributes': {'position': {'size': 3, 'values': 'f64le:AAAA'}}}},
+    }, geometryCache: SceneGeometryCache()), throwsA(isA<SceneResyncRequired>()));
+  });
+
   test('hosted GLES2 sends a moving mesh transform without rebuilding its buffers', () async {
     const channel = MethodChannel('world.ai/retained-transforms');
     final calls = <Map>[];

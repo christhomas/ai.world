@@ -6,6 +6,8 @@ type Wire = Record<string, unknown>;
 type NodeChange = Pick<Node, 'id' | 'part'> & Partial<Pick<Node, 'world' | 'visible'>>
   & { instanceMatrices?: Node['instanceMatrices'] | string };
 export type PackInstanceMatrices = (matrices: Float32Array) => string;
+/** A typed array as the app unpacks it: its element type, little-endian, then its bytes in base64. */
+export type PackArray = (values: Float32Array | Uint16Array | Uint32Array) => string;
 const keyOf = (node: Pick<Node, 'id' | 'part'>) => node.part === undefined ? `${node.id}` : `${node.id}.${node.part}`;
 /**
  * A string that is equal for equal values, to tell what changed since the last packet. It is only
@@ -67,7 +69,19 @@ export class ScenePackets {
   private order: string[] = [];
 
   constructor(private readonly budget = 300_000, private readonly keep = 4,
-    private readonly packInstances?: PackInstanceMatrices) {}
+    private readonly packInstances?: PackInstanceMatrices, private readonly packArray?: PackArray) {}
+
+  /** Geometry as sent: its typed arrays packed when the app asked, as JSON numbers otherwise. */
+  private geometry(node: Node): ScenePacket['geometries'][string] {
+    const pack = this.packArray;
+    if (!pack) return { attributes: node.attributes, indices: node.indices };
+    const packable = (values: unknown): values is Float32Array | Uint16Array | Uint32Array =>
+      values instanceof Float32Array || values instanceof Uint16Array || values instanceof Uint32Array;
+    const attributes = node.attributes && Object.fromEntries(Object.entries(node.attributes).map(([name, attribute]) =>
+      [name, packable(attribute.values) ? { ...attribute, values: pack(attribute.values) } : attribute]));
+    const indices = packable(node.indices) ? pack(node.indices) : node.indices;
+    return { attributes, indices } as unknown as ScenePacket['geometries'][string];
+  }
 
   /** Geometry this many numbers large is sent in one packet at most. */
   get numbersPerPacket(): number { return this.budget; }
@@ -99,7 +113,7 @@ export class ScenePackets {
           const size = Object.values(node.attributes ?? {}).reduce((n, a) => n + a.values.length, 0) + (node.indices?.length ?? 0);
           if (spent > 0 && spent + size > this.budget) { kept[at] = null; withheld++; continue; }
           spent += size;
-          geometries[id] = { attributes: node.attributes, indices: node.indices };
+          geometries[id] = this.geometry(node);
         }
         this.sent.set(id, packet);
         rest.geometryId = id;

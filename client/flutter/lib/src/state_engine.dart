@@ -40,7 +40,7 @@ class StateEngine {
       final remote = await _RemoteEngine.connect(remoteUrl, remoteToken);
       try {
         final ready = jsonDecode(await remote.request(jsonEncode({
-          'session': session, 'options': options, 'instanceMatrixEncoding': 'f32le',
+          'session': session, 'options': options, 'instanceMatrixEncoding': 'f32le', 'geometryEncoding': 'packed',
         }))) as Map;
         final sha = ready['sourceSha'];
         if (ready['version'] != hostContractVersion || sha is! String || !RegExp(r'^[a-f0-9]{40}$').hasMatch(sha)) {
