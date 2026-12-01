@@ -75,23 +75,21 @@ class WorldRendererBridge(
                         (mesh.argument<String>("meshId") ?: error("mesh id missing")) to mesh.mesh()
                     }
                     check(meshes.size == rawMeshes.size) { "duplicate scene mesh" }
-                    val transforms = call.argument<Map<String, Map<String, Any>>>("transforms").orEmpty().mapValues { (_, raw) ->
-                        val transform = MethodCall("meshTransform", raw)
-                        val model = transform.argument<FloatArray>("world") ?: error("mesh transform missing")
-                        val normal = transform.argument<FloatArray>("normal") ?: error("mesh normals missing")
-                        // one placement, or (`mirrors`, `tints`) one for each instance of an instanced node
-                        val count = model.size / 16
-                        val mirrors = transform.argument<FloatArray>("mirrors")
-                        val tints = transform.argument<FloatArray>("tints")
-                        check(!gles3 && count >= 1 && model.size == count * 16 && normal.size == count * 9 &&
-                            (mirrors == null || mirrors.size == count) && (tints == null || tints.size == count * 3) &&
-                            (count == 1 || mirrors != null) &&
-                            model.all { it.isFinite() } && normal.all { it.isFinite() } &&
-                            tints?.all { it.isFinite() } != false) { "invalid mesh transform" }
-                        List(count) { i ->
-                            MeshTransform(model.copyOfRange(i * 16, i * 16 + 16), normal.copyOfRange(i * 9, i * 9 + 9),
-                                if (mirrors != null) mirrors[i] != 0f else transform.argument<Boolean>("mirrored") == true,
-                                tints?.copyOfRange(i * 3, i * 3 + 3) ?: MeshTransform.WHITE)
+                    // every placement in the scene packed into one array: for each mesh its name and
+                    // how many it has; for each, a matrix, a normal matrix, a mirror flag and a tint
+                    val placementIds = call.argument<List<String>>("placementIds").orEmpty()
+                    val placementCounts = call.argument<IntArray>("placementCounts") ?: IntArray(0)
+                    val placementData = call.argument<FloatArray>("placementData") ?: FloatArray(0)
+                    check(!gles3 || placementIds.isEmpty()) { "mesh transforms are for the legacy renderer" }
+                    check(placementCounts.size == placementIds.size && placementCounts.all { it >= 1 } &&
+                        placementData.size == placementCounts.sum() * PLACEMENT_FLOATS &&
+                        placementData.all { it.isFinite() }) { "invalid mesh transform" }
+                    var placementAt = 0
+                    val transforms = placementIds.indices.associate { index ->
+                        placementIds[index] to List(placementCounts[index]) {
+                            val at = placementAt; placementAt += PLACEMENT_FLOATS
+                            MeshTransform(placementData.copyOfRange(at, at + 16), placementData.copyOfRange(at + 16, at + 25),
+                                placementData[at + 25] != 0f, placementData.copyOfRange(at + 26, at + 29))
                         }
                     }
                     // a mesh's opacity alone, which it draws with as a uniform: nothing to upload again
@@ -1003,6 +1001,8 @@ private class GLWorldRenderer(
 private const val STARTUP_TIMEOUT_MS = 5_000L
 /** How many directional lights the shader adds up; FRAGMENT_SHADER's arrays and loop are this long. */
 private const val DIRECTIONAL_LIGHTS = 4
+/** Floats per packed placement, as `NativeWorldRenderer.placementFloats`: matrix, normal matrix, mirror flag, tint. */
+private const val PLACEMENT_FLOATS = 29
 private const val DISPOSAL_TIMEOUT_MS = 250L
 
 private fun FloatArray.buffer(): FloatBuffer = ByteBuffer.allocateDirect(size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(this@buffer); position(0) }

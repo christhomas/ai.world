@@ -186,7 +186,7 @@ void main() {
     }, geometryCache: cache));
     final first = calls.single;
     expect((((first['meshes'] as List).single as Map)['vertices'] as Float32List).first, 0);
-    expect((first['transforms'] as Map)['scene:1']['world'], translated);
+    expect(placementsOf(first)!['scene:1']!['world'], translated);
 
     final reflected = [...translated]..[0] = -2..[12] = 6;
     Map<String, dynamic> delta(int generation, List<double> matrix) => {
@@ -195,13 +195,13 @@ void main() {
     };
     await pipeline.draw(SceneFrame.fromJson(delta(2, reflected), geometryCache: cache));
     expect(calls.last['meshes'], isEmpty);
-    final transform = (calls.last['transforms'] as Map)['scene:1'] as Map;
+    final transform = placementsOf(calls.last)!['scene:1'] as Map;
     expect(transform['world'], reflected);
     expect((transform['normal'] as Float32List).first, -0.5);
     expect(transform['mirrored'], true);
     await pipeline.draw(SceneFrame.fromJson(delta(3, reflected), geometryCache: cache));
     expect(calls.last['meshes'], isEmpty);
-    expect(calls.last['transforms'], isNull);
+    expect(placementsOf(calls.last), isNull);
     await renderer.dispose();
   });
 
@@ -252,10 +252,10 @@ void main() {
     final mesh = (summer['meshes'] as List).single as Map;
     expect((mesh['vertices'] as Float32List).length, 3 * RenderMesh.floatsPerVertex);
     expect((mesh['vertices'] as Float32List)[6], closeTo(0.5, 1e-6));
-    expect(((summer['transforms'] as Map)['scene:1'] as Map)['tints'], [0.5, 0.5, 0.5, 1, 1, 1]);
+    expect((placementsOf(summer)!['scene:1'] as Map)['tints'], [0.5, 0.5, 0.5, 1, 1, 1]);
     final winter = await draw(0.5);
     expect(((winter['meshes'] as List).single as Map)['vertices'] as Float32List, hasLength(6 * RenderMesh.floatsPerVertex));
-    expect(winter['transforms'], isNull);
+    expect(placementsOf(winter), isNull);
     await renderer.dispose();
   });
 
@@ -374,7 +374,7 @@ void main() {
     await pipeline.draw(moved);
     expect(calls.last['meshes'], isEmpty);
     expect(calls.last['meshIds'], ['scene:1', 'scene:2']);
-    expect((calls.last['transforms'] as Map).keys, ['scene:1']);
+    expect(placementsOf(calls.last)!.keys, ['scene:1']);
     expect(calls.last['removed'], isEmpty);
 
     // the node left alone last time is still looked at when a later delta changes it
@@ -417,7 +417,7 @@ void main() {
     // a node that has not moved is baked into one buffer, so all its instances are one draw
     final first = calls.single;
     expect((((first['meshes'] as List).single as Map)['vertices'] as Float32List).length, 6 * RenderMesh.floatsPerVertex);
-    expect(first['transforms'], isNull);
+    expect(placementsOf(first), isNull);
 
     Future<void> move(int generation, List<double> matrices) => pipeline.draw(SceneFrame.fromJson({
       ...fields, 'full': false, 'generation': generation, 'frame': frame, 'geometries': <String, Object>{},
@@ -428,7 +428,7 @@ void main() {
     final mesh = (calls.last['meshes'] as List).single as Map;
     expect((mesh['vertices'] as Float32List).length, 3 * RenderMesh.floatsPerVertex);
     expect((mesh['vertices'] as Float32List)[6], 1);
-    final placed = (calls.last['transforms'] as Map)['scene:1'] as Map;
+    final placed = placementsOf(calls.last)!['scene:1'] as Map;
     expect(placed['world'], [...at(3), ...at(4)]);
     expect((placed['normal'] as Float32List).length, 18);
     expect(placed['mirrors'], [0, 0]);
@@ -436,7 +436,7 @@ void main() {
     // and from then on moving sends only where its instances are
     await move(3, <double>[...at(5), ...at(6)]);
     expect(calls.last['meshes'], isEmpty);
-    expect(((calls.last['transforms'] as Map)['scene:1'] as Map)['world'], [...at(5), ...at(6)]);
+    expect((placementsOf(calls.last)!['scene:1'] as Map)['world'], [...at(5), ...at(6)]);
     await renderer.dispose();
   });
 
@@ -1230,3 +1230,27 @@ Matcher closeToList(List<double> expected) => predicate<List<double>>(
           .every((difference) => difference < 0.00001),
   'is within 0.00001 of $expected',
 );
+
+/// The packed placements of one `applyScene` call, as a map of mesh name to its matrices, normal
+/// matrices, mirror flags and tints (and `mirrored` for a single placement); null when it sent none.
+Map<String, Map<String, Object>>? placementsOf(Map call) {
+  final ids = call['placementIds'] as List?;
+  if (ids == null) return null;
+  final counts = call['placementCounts'] as Int32List, data = call['placementData'] as Float32List;
+  const floats = NativeWorldRenderer.placementFloats;
+  final result = <String, Map<String, Object>>{};
+  var at = 0;
+  for (var i = 0; i < ids.length; i++) {
+    final n = counts[i];
+    final world = Float32List(n * 16), normal = Float32List(n * 9), mirrors = Float32List(n), tints = Float32List(n * 3);
+    for (var j = 0; j < n; j++, at += floats) {
+      world.setRange(j * 16, j * 16 + 16, data, at);
+      normal.setRange(j * 9, j * 9 + 9, data, at + 16);
+      mirrors[j] = data[at + 25];
+      tints.setRange(j * 3, j * 3 + 3, data, at + 26);
+    }
+    result[ids[i] as String] = {'world': world, 'normal': normal, 'mirrors': mirrors, 'tints': tints,
+      if (n == 1) 'mirrored': mirrors[0] == 1};
+  }
+  return result;
+}

@@ -147,9 +147,46 @@ final class NativeWorldRenderer {
       'frame': _sceneMessage(projection: projection, world: world, background: background,
         renderTimeMs: renderTimeMs, fog: fog, coast: coast, nodes: nodes),
       'cutaway': cutaway.toMessage(), 'meshes': meshes.map(_meshMessage).toList(), 'removed': removed,
-      if (transforms.isNotEmpty) 'transforms': transforms,
+      if (transforms.isNotEmpty) ..._packPlacements(transforms),
       if (opacities.isNotEmpty) 'opacities': opacities,
     });
+
+  /// Every placement in a scene as one array the channel copies at once, rather than a map of
+  /// small typed lists it encodes, and the renderer decodes, one at a time: for each mesh its name
+  /// and how many placements it has, and for each placement its matrix (16), normal matrix (9),
+  /// whether it mirrors (1) and its tint (3).
+  static Map<String, Object> _packPlacements(Map<String, Map<String, Object>> transforms) {
+    var total = 0;
+    final counts = Int32List(transforms.length);
+    var at = 0;
+    for (final transform in transforms.values) {
+      final n = (transform['world'] as Float32List).length ~/ 16;
+      counts[at++] = n;
+      total += n;
+    }
+    final data = Float32List(total * placementFloats);
+    var offset = 0;
+    for (final transform in transforms.values) {
+      final world = transform['world'] as Float32List, normal = transform['normal'] as Float32List;
+      final mirrors = transform['mirrors'] as Float32List?, tints = transform['tints'] as Float32List?;
+      final n = world.length ~/ 16;
+      for (var i = 0; i < n; i++) {
+        data.setRange(offset, offset + 16, world, i * 16);
+        data.setRange(offset + 16, offset + 25, normal, i * 9);
+        data[offset + 25] = mirrors != null ? mirrors[i] : (transform['mirrored'] == true ? 1 : 0);
+        if (tints != null) {
+          data.setRange(offset + 26, offset + 29, tints, i * 3);
+        } else {
+          data[offset + 26] = 1; data[offset + 27] = 1; data[offset + 28] = 1;
+        }
+        offset += placementFloats;
+      }
+    }
+    return {'placementIds': transforms.keys.toList(), 'placementCounts': counts, 'placementData': data};
+  }
+
+  /// Floats per packed placement: matrix, normal matrix, mirror flag, tint.
+  static const placementFloats = 29;
 
   static Map<String, Object> _sceneMessage({
     required Float32List projection, required Float32List world, required int background,
