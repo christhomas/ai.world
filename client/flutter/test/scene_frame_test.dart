@@ -310,7 +310,7 @@ void main() {
     const identity = <double>[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
     final camera = {'orthographic': true, 'projection': identity, 'world': identity};
     final fields = {'version': 1, 'removed': <String>[], 'released': <String>[], 'changes': <Object>[]};
-    Map<String, Object> rain(double opacity) => {
+    Map<String, Object?> rain(double opacity) => {
       'id': 1, 'parent': null, 'kind': 'mesh', 'visible': true, 'world': identity, 'geometryId': 'g1',
       'material': {'intent': 'lit', 'transparent': true, 'opacity': opacity},
     };
@@ -350,7 +350,7 @@ void main() {
       'nodes': <Object>[],
     };
     final fields = {'version': 1, 'removed': <String>[], 'released': <String>[]};
-    Map<String, Object> node(int id, String geometry) => {
+    Map<String, Object?> node(int id, String geometry) => {
       'id': id, 'parent': null, 'kind': 'mesh', 'visible': true, 'world': at(id.toDouble()), 'geometryId': geometry,
       'material': {'intent': 'lit'},
     };
