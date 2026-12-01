@@ -57,6 +57,7 @@ let browser;
 let viewer = null;
 let timed = false;
 let stats = false;
+const wire = [];
 let frameWindow = 0;
 let sentFrames = 0;
 let acknowledgedFrames = 0;
@@ -262,9 +263,11 @@ listener.on('connection', (socket, request) => {
     socket.on('message', (bytes, binary) => {
       if (viewer?.readyState !== WebSocket.OPEN) return;
       if (!binary) {
-        if (stats) viewer.send(`{"videoStats":${bytes.toString()}}`);
+        if (stats) viewer.send(`{"videoStats":${bytes.toString()},"wire":${JSON.stringify(wire.splice(0))}}`);
         return;
       }
+      // Chrome stamps captured frames with the system's monotonic clock in microseconds, as Node's hrtime does.
+      if (stats) wire.push(Number(process.hrtime.bigint() / 1000n - bytes.readBigUInt64BE(0)) / 1000);
       if (viewer.bufferedAmount > 1_048_576) { viewer.close(1011, 'Video fell behind'); return; }
       sentFrames++;
       viewer.send(timed ? bytes : bytes.subarray(8), { binary: true });
@@ -275,6 +278,7 @@ listener.on('connection', (socket, request) => {
     const protocol = request.headers['x-ai-world-video-timestamps'];
     timed = protocol === '1' || protocol === '2';
     stats = request.headers['x-ai-world-video-stats'] === '1';
+    wire.length = 0;
     // The TCP socket can accept seconds of video while the TV is stalled. Count frames
     // accepted by its decoder so the producer can skip new captures before encoding them.
     frameWindow = protocol === '2' ? Math.ceil(fps / 6) : 0;

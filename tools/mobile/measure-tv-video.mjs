@@ -29,7 +29,7 @@ let previousPts;
 const captureIntervals = [], deliveryIntervals = [];
 const inputRoundTrips = [], hostInputTimes = [];
 const pendingInput = new Map();
-const hostFrames = [];
+const hostFrames = [], wireLatency = [];
 let hostSkipped = 0;
 let inputId = 0;
 
@@ -55,8 +55,12 @@ function hostSummary() {
     meanBytes: Math.round(hostFrames.reduce((sum, f) => sum + f[4], 0) / hostFrames.length),
     queueMs: cadence(hostFrames.map(f => f[1])),
     encodeMs: cadence(hostFrames.map(f => f[2])),
+    keyFrameEncodeMs: cadence(hostFrames.filter(f => f[5]).map(f => f[2])),
+    keyFrameBytes: cadence(hostFrames.filter(f => f[5]).map(f => f[4])),
     captureToSendMs: captured.length ? cadence(captured) : undefined,
     captureToSendAboveFastestMs: cadence(offsets.map(v => v - fastest)),
+    // From the tab capture to the host writing the encoded frame to the TV's socket.
+    captureToWireMs: wireLatency.length ? cadence(wireLatency) : undefined,
     sendIntervalMs: cadence(sends.slice(1).map((v, i) => v - sends[i])),
   };
 }
@@ -67,6 +71,7 @@ try {
       const message = JSON.parse(data.toString());
       if (message.videoStats) {
         hostFrames.push(...message.videoStats.frames);
+        wireLatency.push(...message.wire);
         hostSkipped = message.videoStats.skipped;
       } else if (message.inputApplied) {
         const sentAt = pendingInput.get(message.inputApplied);
