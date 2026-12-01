@@ -15,7 +15,11 @@ const width = height === 1080 ? 1920 : 1280;
 const fps = Number(process.env.TV_VIDEO_FPS ?? '60');
 if (fps !== 30 && fps !== 60) throw new Error('TV_VIDEO_FPS must be 30 or 60');
 const quality = process.env.TV_VIDEO_QUALITY ?? 'medium';
-const bitrate = (fps === 60 ? 6_000_000 : 4_000_000) * (height === 1080 ? 1.5 : 1);
+const bitrate = Number(process.env.TV_VIDEO_BITRATE ?? (fps === 60 ? 6_000_000 : 4_000_000) * (height === 1080 ? 1.5 : 1));
+if (!Number.isInteger(bitrate) || bitrate < 500_000 || bitrate > 20_000_000) throw new Error('TV_VIDEO_BITRATE must be 500000 through 20000000');
+// A key frame is several times a normal frame's size; on a slow link each one arrives late.
+const keyInterval = Number(process.env.TV_VIDEO_KEY_SECONDS ?? '1');
+if (!(keyInterval >= 0.5 && keyInterval <= 10)) throw new Error('TV_VIDEO_KEY_SECONDS must be 0.5 through 10');
 // H.264 levels: 3.1 (720p30), 3.2 (720p60), 4.0 (1080p30), 4.2 (1080p60).
 const level = height === 1080 ? (fps === 60 ? '2a' : '28') : (fps === 60 ? '20' : '1f');
 const testPattern = process.env.TV_VIDEO_TEST_PATTERN === '1';
@@ -113,7 +117,7 @@ function setInput(socket, update, inputId) {
 // Runs in a page worker so the game's own frame work cannot delay reading, encoding or sending frames.
 // It receives the captured tab's frame stream and the stream settings.
 async function streamFrames({ data: { readable, options } }) {
-  const { endpoint, fps, bitrate, level, frameWindow, stats, width, height } = options;
+  const { endpoint, fps, bitrate, level, frameWindow, stats, width, height, keyInterval } = options;
   const reader = readable.getReader();
   const socket = new WebSocket(endpoint);
   try {
@@ -129,7 +133,8 @@ async function streamFrames({ data: { readable, options } }) {
   const { supported } = await VideoEncoder.isConfigSupported(hardware);
   let sent = 0, acknowledged = 0;
   const skipped = { encoder: 0, socket: 0, window: 0 };
-  socket.onmessage = ({ data }) => { acknowledged = Number(data); };
+  let keyWanted = false;
+  socket.onmessage = ({ data }) => { if (data === 'key') keyWanted = true; else acknowledged = Number(data); };
   // Optional per-frame timings: when the tab handed the frame over, when encoding started and ended.
   const pending = new Map(), timings = [];
   const encoder = new VideoEncoder({
@@ -165,8 +170,10 @@ async function streamFrames({ data: { readable, options } }) {
       const skip = queued >= 3 ? 'encoder' : socket.bufferedAmount >= 524288 ? 'socket'
         : frameWindow && sent - acknowledged + queued >= frameWindow ? 'window' : undefined;
       if (!skip) {
-        const keyFrame = value.timestamp - lastKey >= 1_000_000;
-        if (keyFrame) lastKey = value.timestamp;
+        const since = value.timestamp - lastKey;
+        // Requested key frames come at most four times a second, so a confused TV cannot flood the link.
+        const keyFrame = since >= keyInterval * 1_000_000 || (keyWanted && since >= 250_000);
+        if (keyFrame) { lastKey = value.timestamp; keyWanted = false; }
         if (stats) pending.set(value.timestamp, { read, encode: performance.now(), capture: value.metadata?.().captureTime });
         encoder.encode(value, { keyFrame });
       } else skipped[skip]++;
@@ -268,7 +275,7 @@ async function startCapture() {
       worker.postMessage({readable, options: {...options, width: innerWidth, height: innerHeight}}, [readable]);
       const {hardware} = await started;
       return {hardware, capture: track.getSettings()};
-    })(${JSON.stringify({ endpoint, fps, bitrate, level, frameWindow, stats })})`,
+    })(${JSON.stringify({ endpoint, fps, bitrate, level, frameWindow, stats, keyInterval })})`,
   });
   if (reply.exceptionDetails || !reply.result.value) {
     throw new Error(`Offscreen tab capture did not start: ${reply.exceptionDetails?.exception?.description ?? 'no result'}`);
@@ -307,8 +314,10 @@ listener.on('connection', (socket, request) => {
     socket.on('message', (bytes, binary) => {
       if (binary || bytes.length > 4096) return;
       try {
-        const { input, inputId, videoAck } = JSON.parse(bytes.toString());
+        const { input, inputId, videoAck, keyFrame } = JSON.parse(bytes.toString());
         if (input) setInput(socket, input, inputId);
+        // A TV decoder that lost its place asks for a fresh key frame rather than waiting for one.
+        if (keyFrame === true && producer?.readyState === WebSocket.OPEN) producer.send('key');
         if (frameWindow && Number.isSafeInteger(videoAck) && videoAck > acknowledgedFrames && videoAck <= sentFrames &&
             producer?.readyState === WebSocket.OPEN) {
           acknowledgedFrames = videoAck;

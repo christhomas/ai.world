@@ -45,7 +45,9 @@ game offscreen and check the decoded frame rate against 30 FPS. It also reports 
 time, frame interval jitter and latency from tab capture to the socket. Set `TV_VIDEO_HEIGHT=1080`
 on the service to stream 1080p instead of 720p. `TV_VIDEO_TEST_PATTERN=1` streams a moving test
 pattern instead of the game, and `TV_VIDEO_SOFTWARE_GL=1` draws with SwiftShader when the render
-device is unavailable. Both are for measurement only.
+device is unavailable. Both are for measurement only. `TV_VIDEO_BITRATE` (bits per second) and
+`TV_VIDEO_KEY_SECONDS` (the key frame interval, default 1) tune the stream for a slower link; a
+viewer can also send `{"keyFrame":true}` to ask for a key frame at once.
 
 A build configured with both `TV_GAME_HOST` and `TV_VIDEO_HOST` carries both renderers: the TV
 drawing the world itself, and the Ryzen's video of it. Click both thumbsticks together (within 0.4 s of each other) to flip
