@@ -19,10 +19,10 @@ void main() {
     // The first connection hangs until released, as a slow link would; the second streams.
     final release = Completer<void>();
     final streams = <WebSocket>[];
+    var connections = 0;
     late HttpServer server;
     await tester.runAsync(() async {
       server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      var connections = 0;
       server.listen((request) async {
         if (connections++ == 0) {
           await release.future;
@@ -45,18 +45,27 @@ void main() {
         await tester.pump();
       }
     }
-    Future<void> wait() => settle(() => false, steps: 15);
 
     await tester.pumpWidget(MaterialApp(home: TvVideo(key: const ValueKey('first'), address: address, token: 't')));
-    await wait();
+    await settle(() => connections == 1);
+    expect(connections, 1);
     // Flip away and back: the first renderer is disposed while its connection is still pending.
     await tester.pumpWidget(const MaterialApp(home: SizedBox()));
     await tester.pumpWidget(MaterialApp(home: TvVideo(key: const ValueKey('second'), address: address, token: 't')));
     await settle(() => calls.contains('open'));
     expect(calls, ['open']);
 
-    release.complete();
-    await wait();
+    // The widget reports the end of a connection just before it cleans up.
+    final print = debugPrint;
+    var stopped = false;
+    debugPrint = (message, {wrapWidth}) => stopped |= message?.startsWith('TV video stopped') ?? false;
+    try {
+      release.complete();
+      await settle(() => stopped);
+    } finally {
+      debugPrint = print;
+    }
+    expect(stopped, isTrue);
     await tester.pump();
     expect(calls, ['open'], reason: 'only the renderer that opened the decoder may close it');
 

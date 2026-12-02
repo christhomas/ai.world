@@ -217,7 +217,13 @@ async function streamFrames({ data: { readable, options } }) {
 let game;
 let cdp;
 function openGame() {
-  game ??= launchGame().catch((error) => { game = undefined; throw error; });
+  if (game) return game;
+  const launch = launchGame().catch((error) => {
+    // A newer launch may have replaced this one after its browser exited.
+    if (game === launch) game = undefined;
+    throw error;
+  });
+  game = launch;
   return game;
 }
 

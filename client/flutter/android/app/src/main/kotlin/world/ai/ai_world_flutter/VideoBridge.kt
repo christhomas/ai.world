@@ -176,6 +176,9 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
     private fun enqueue(bytes: ByteArray): Boolean {
         val size = bytes.size - timestampBytes
         check(size in 1..1024 * 1024)
+        // A hidden app has no surface to decode onto. Skip its frames, timings included; the first one
+        // after it returns asks for a key frame.
+        val target = surface ?: return false
         val now = System.nanoTime()
         val ptsUs = if (timestampBytes > 0) ByteBuffer.wrap(bytes).long else now / 1000L
         check(ptsUs > previousPtsUs && ptsUs <= Long.MAX_VALUE / 1000L) { "Invalid video timestamp" }
@@ -185,9 +188,6 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         }
         previousArrivalNs = now
         previousPtsUs = ptsUs
-        // A hidden app has no surface to decode onto. Skip its frames; the first one after it returns
-        // asks for a key frame.
-        val target = surface ?: return false
         val codec = decoder ?: configure(bytes, target) ?: return true
         val until = System.nanoTime() + 500_000_000L
         var index: Int
