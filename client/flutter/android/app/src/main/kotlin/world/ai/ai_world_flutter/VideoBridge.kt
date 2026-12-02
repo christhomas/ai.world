@@ -111,7 +111,7 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         (old.parent as? ViewGroup)?.removeView(old)
     }
 
-    private fun configure(bytes: ByteArray): MediaCodec? {
+    private fun configure(bytes: ByteArray, target: Surface): MediaCodec? {
         val starts = ArrayList<Pair<Int, Int>>()
         var at = timestampBytes
         while (at + 3 < bytes.size) {
@@ -152,7 +152,7 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         format.setInteger("low-latency", 1)
         format.setInteger("vdec-lowlatency", 1)
         for ((type, buffer) in parameters) format.setByteBuffer("csd-${type - 7}", buffer)
-        codec.configure(format, checkNotNull(surface), null, 0)
+        codec.configure(format, target, null, 0)
         codec.setOnFrameRenderedListener({ _, _, now ->
             if (decoder !== codec) return@setOnFrameRenderedListener
             if (started == 0L) started = now
@@ -185,7 +185,10 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         }
         previousArrivalNs = now
         previousPtsUs = ptsUs
-        val codec = decoder ?: configure(bytes) ?: return true
+        // A hidden app has no surface to decode onto. Skip its frames; the first one after it returns
+        // asks for a key frame.
+        val target = surface ?: return false
+        val codec = decoder ?: configure(bytes, target) ?: return true
         val until = System.nanoTime() + 500_000_000L
         var index: Int
         do {
