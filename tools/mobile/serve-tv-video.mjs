@@ -53,6 +53,8 @@ requestAnimationFrame(draw);
 const token = process.env.TV_GAME_TOKEN;
 if (!token) throw new Error('TV_GAME_TOKEN is required');
 const producerPath = `/capture/${randomUUID()}`;
+// Counts viewers. A capture belongs to one, so what a viewer that left had started cannot serve or end the next.
+let session = 0;
 const pagePort = Number(process.env.TV_PAGE_PORT ?? '8795');
 const port = Number(process.env.TV_VIDEO_PORT ?? '8794');
 const outDir = await mkdtemp(join(tmpdir(), 'ai-world-video-page-'));
@@ -78,7 +80,7 @@ const actions = new Map([['interact', 'Enter'], ['attack', 'x'], ['pack', 'i'], 
 const authorization = Buffer.from(`Bearer ${token}`);
 const listener = new WebSocketServer({ host: '127.0.0.1', port, maxPayload: 2 * 1024 * 1024,
   verifyClient: ({ req }) => {
-    if (req.url === producerPath) return viewer !== null && producer === null;
+    if (req.url === `${producerPath}/${session}`) return viewer !== null && producer === null;
     if (req.url !== '/video' || viewer !== null) return false;
     const sent = Buffer.from(req.headers.authorization ?? '');
     return sent.length === authorization.length && timingSafeEqual(sent, authorization);
@@ -287,10 +289,12 @@ async function loadGame(launched) {
   cdp = await page.context().newCDPSession(page);
 }
 
-async function startCapture() {
+async function startCapture(id) {
   await openGame();
+  // The viewer left while the game was loading.
+  if (id !== session || viewer === null) return;
   await pauseGame(false);
-  const endpoint = `ws://127.0.0.1:${port}${producerPath}`;
+  const endpoint = `ws://127.0.0.1:${port}${producerPath}/${id}`;
   const reply = await cdp.send('Runtime.evaluate', {
     awaitPromise: true, userGesture: true, returnByValue: true,
     expression: `(async (options) => {
@@ -327,11 +331,11 @@ async function startCapture() {
 }
 
 listener.on('connection', (socket, request) => {
-  if (request.url === producerPath) {
+  if (request.url.startsWith(producerPath)) {
     producer = socket;
     viewer.send(JSON.stringify({ width, height, fps, timestamps: timed, frameWindow }));
     socket.on('message', (bytes, binary) => {
-      if (viewer?.readyState !== WebSocket.OPEN) return;
+      if (producer !== socket || viewer?.readyState !== WebSocket.OPEN) return;
       if (!binary) {
         if (stats) viewer.send(`{"videoStats":${bytes.toString()},"wire":${JSON.stringify(wire.splice(0))}}`);
         return;
@@ -342,9 +346,14 @@ listener.on('connection', (socket, request) => {
       sentFrames++;
       viewer.send(timed ? bytes : bytes.subarray(8), { binary: true });
     });
-    socket.on('close', () => { producer = null; viewer?.close(1011, 'Video capture stopped'); });
+    socket.on('close', () => {
+      if (producer !== socket) return;
+      producer = null;
+      viewer?.close(1011, 'Video capture stopped');
+    });
   } else {
     viewer = socket;
+    const id = ++session;
     const protocol = request.headers['x-ai-world-video-timestamps'];
     timed = protocol === '1' || protocol === '2';
     stats = request.headers['x-ai-world-video-stats'] === '1';
@@ -376,8 +385,9 @@ listener.on('connection', (socket, request) => {
       }).catch(() => {});
       viewer = null;
       producer?.close();
+      producer = null;
     });
-    void startCapture().catch((error) => {
+    void startCapture(id).catch((error) => {
       console.error(`TV video startup failed: ${error.message}`);
       socket.close(1011, 'Video could not start');
     });
