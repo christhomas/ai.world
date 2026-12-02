@@ -6,6 +6,7 @@ import android.media.MediaFormat
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.Process
 import android.util.Log
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -19,7 +20,7 @@ import kotlin.math.ceil
 /** Presents Annex B H.264 access units directly to an Android decoder surface. */
 internal class VideoBridge(messenger: BinaryMessenger, private val activity: Activity) {
     private val channel = MethodChannel(messenger, "world.ai/video")
-    private val thread = HandlerThread("ai-world-video").apply { start() }
+    private val thread = HandlerThread("ai-world-video", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
     private val main = Handler(Looper.getMainLooper())
     private var view: SurfaceView? = null
@@ -38,6 +39,10 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
     private val sourceGaps = ArrayList<Long>()
     private val arrivalGaps = ArrayList<Long>()
     private val renderGaps = ArrayList<Long>()
+    private val decodeTimes = ArrayList<Long>()
+    private val queuedAt = LongArray(64)
+    private val queuedPts = LongArray(64)
+    private var queuedNext = 0
 
     init {
         channel.setMethodCallHandler { call, result ->
@@ -56,7 +61,8 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
             handler.post {
                 try {
                     val response = when (call.method) {
-                        "frame" -> { enqueue(requireNotNull(bytes)); null }
+                        // True while the decoder waits for a key frame, so the app can ask for one.
+                        "frame" -> enqueue(requireNotNull(bytes))
                         "close" -> { closeDecoder(); main.post(::removeView); null }
                         else -> throw IllegalArgumentException("Unknown video operation")
                     }
@@ -105,7 +111,7 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         (old.parent as? ViewGroup)?.removeView(old)
     }
 
-    private fun configure(bytes: ByteArray): MediaCodec? {
+    private fun configure(bytes: ByteArray, target: Surface): MediaCodec? {
         val starts = ArrayList<Pair<Int, Int>>()
         var at = timestampBytes
         while (at + 3 < bytes.size) {
@@ -137,6 +143,8 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         decoder = codec
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1024 * 1024)
+        // Android 9 has no KEY_LOW_LATENCY (API 30); realtime priority (API 23) is what it offers.
+        format.setInteger(MediaFormat.KEY_PRIORITY, 0)
         if (frameRate > 0) {
             format.setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
             format.setInteger(MediaFormat.KEY_OPERATING_RATE, frameRate)
@@ -144,7 +152,7 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         format.setInteger("low-latency", 1)
         format.setInteger("vdec-lowlatency", 1)
         for ((type, buffer) in parameters) format.setByteBuffer("csd-${type - 7}", buffer)
-        codec.configure(format, checkNotNull(surface), null, 0)
+        codec.configure(format, target, null, 0)
         codec.setOnFrameRenderedListener({ _, _, now ->
             if (decoder !== codec) return@setOnFrameRenderedListener
             if (started == 0L) started = now
@@ -155,7 +163,7 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
             if (ms >= 5000) {
                 Log.i("AIWorldVideo", "VIDEO_RATE frames=$rendered interval=${ms}ms decoder=${codec.name}")
                 Log.i("AIWorldVideo", "VIDEO_CADENCE ms p50/p95/p99/max " +
-                    "source=${gaps(sourceGaps)} arrival=${gaps(arrivalGaps)} render=${gaps(renderGaps)} late=$lateFrames")
+                    "source=${gaps(sourceGaps)} arrival=${gaps(arrivalGaps)} render=${gaps(renderGaps)} decode=${gaps(decodeTimes)} late=$lateFrames")
                 started = now
                 rendered = 0
                 lateFrames = 0
@@ -165,9 +173,12 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         return codec
     }
 
-    private fun enqueue(bytes: ByteArray) {
+    private fun enqueue(bytes: ByteArray): Boolean {
         val size = bytes.size - timestampBytes
         check(size in 1..1024 * 1024)
+        // A hidden app has no surface to decode onto. Skip its frames, timings included; the first one
+        // after it returns asks for a key frame.
+        val target = surface ?: return false
         val now = System.nanoTime()
         val ptsUs = if (timestampBytes > 0) ByteBuffer.wrap(bytes).long else now / 1000L
         check(ptsUs > previousPtsUs && ptsUs <= Long.MAX_VALUE / 1000L) { "Invalid video timestamp" }
@@ -177,7 +188,7 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         }
         previousArrivalNs = now
         previousPtsUs = ptsUs
-        val codec = decoder ?: configure(bytes) ?: return
+        val codec = decoder ?: configure(bytes, target) ?: return true
         val until = System.nanoTime() + 500_000_000L
         var index: Int
         do {
@@ -187,14 +198,18 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         if (index < 0) {
             Log.w("AIWorldVideo", "Decoder stalled, waiting for the next keyframe")
             resetDecoder()
-            return
+            return true
         }
         val input = checkNotNull(codec.getInputBuffer(index))
         input.clear()
         input.put(bytes, timestampBytes, size)
+        queuedAt[queuedNext] = System.nanoTime()
+        queuedPts[queuedNext] = ptsUs
+        queuedNext = (queuedNext + 1) % queuedAt.size
         codec.queueInputBuffer(index, 0, size, ptsUs, 0)
         drain(codec)
         handler.postDelayed({ if (decoder === codec) runCatching { drain(codec) } }, 6)
+        return false
     }
 
     private fun drain(codec: MediaCodec) {
@@ -203,6 +218,10 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
             val output = codec.dequeueOutputBuffer(info, 0)
             if (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
             if (output < 0) return
+            // Time the decoder held this frame, from queueing to output.
+            for (i in queuedAt.indices) {
+                if (queuedPts[i] == info.presentationTimeUs && queuedAt[i] != 0L) decodeTimes.add(System.nanoTime() - queuedAt[i])
+            }
             if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                 codec.releaseOutputBuffer(output, false)
             } else if (timestampBytes == 0) {
@@ -255,6 +274,8 @@ internal class VideoBridge(messenger: BinaryMessenger, private val activity: Act
         sourceGaps.clear()
         arrivalGaps.clear()
         renderGaps.clear()
+        decodeTimes.clear()
+        queuedAt.fill(0L)
     }
 
     fun dispose() {

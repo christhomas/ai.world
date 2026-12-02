@@ -18,7 +18,7 @@ const png = join(folder, 'decoded.png');
 const stream = createWriteStream(video, { mode: 0o600 });
 const written = once(stream, 'finish');
 const connection = new WebSocket(`ws://127.0.0.1:${port}/video`, {
-  headers: { Authorization: `Bearer ${token}`, 'X-AI-World-Video-Timestamps': '2' },
+  headers: { Authorization: `Bearer ${token}`, 'X-AI-World-Video-Timestamps': '2', 'X-AI-World-Video-Stats': '1' },
 });
 const firstFrame = Promise.withResolvers();
 let began;
@@ -29,19 +29,51 @@ let previousPts;
 const captureIntervals = [], deliveryIntervals = [];
 const inputRoundTrips = [], hostInputTimes = [];
 const pendingInput = new Map();
+const hostFrames = [], wireLatency = [];
+let hostSkipped = 0;
 let inputId = 0;
 
 function cadence(intervals) {
   const sorted = intervals.slice().sort((a, b) => a - b);
   const at = p => Number(sorted[Math.ceil(sorted.length * p) - 1]?.toFixed(2));
-  return { p50: at(.5), p95: at(.95), p99: at(.99), max: at(1) };
+  const mean = intervals.reduce((sum, value) => sum + value, 0) / intervals.length;
+  const sd = Math.sqrt(intervals.reduce((sum, value) => sum + (value - mean) ** 2, 0) / intervals.length);
+  return { p50: at(.5), p95: at(.95), p99: at(.99), max: at(1), sd: Number(sd.toFixed(2)) };
+}
+
+// Host timings per encoded frame: [timestamp µs, queue ms, encode ms, capture-to-send ms | null, bytes, key, read ms, sent ms].
+function hostSummary() {
+  if (!hostFrames.length) return undefined;
+  const sends = hostFrames.map(f => f[7]);
+  const captured = hostFrames.map(f => f[3]).filter(v => v !== null);
+  // Without capture metadata, compare frame timestamps with send times; the fastest frame bounds the clock offset.
+  const offsets = hostFrames.map(f => f[7] - f[0] / 1000);
+  const fastest = Math.min(...offsets);
+  return {
+    frames: hostFrames.length, skipped: hostSkipped,
+    keyFrames: hostFrames.filter(f => f[5]).length,
+    meanBytes: Math.round(hostFrames.reduce((sum, f) => sum + f[4], 0) / hostFrames.length),
+    queueMs: cadence(hostFrames.map(f => f[1])),
+    encodeMs: cadence(hostFrames.map(f => f[2])),
+    keyFrameEncodeMs: cadence(hostFrames.filter(f => f[5]).map(f => f[2])),
+    keyFrameBytes: cadence(hostFrames.filter(f => f[5]).map(f => f[4])),
+    captureToSendMs: captured.length ? cadence(captured) : undefined,
+    captureToSendAboveFastestMs: cadence(offsets.map(v => v - fastest)),
+    // From the tab capture to the host writing the encoded frame to the TV's socket.
+    captureToWireMs: wireLatency.length ? cadence(wireLatency) : undefined,
+    sendIntervalMs: cadence(sends.slice(1).map((v, i) => v - sends[i])),
+  };
 }
 
 try {
   connection.on('message', (data, binary) => {
     if (!binary) {
       const message = JSON.parse(data.toString());
-      if (message.inputApplied) {
+      if (message.videoStats) {
+        hostFrames.push(...message.videoStats.frames);
+        wireLatency.push(...message.wire);
+        hostSkipped = message.videoStats.skipped;
+      } else if (message.inputApplied) {
         const sentAt = pendingInput.get(message.inputApplied);
         if (sentAt !== undefined) {
           pendingInput.delete(message.inputApplied);
@@ -96,7 +128,7 @@ try {
   const result = {
     ...dimensions, targetFps: dimensions.fps, frames, seconds: span, fps: (frames - 1) / span,
     captureIntervalMs: cadence(captureIntervals), deliveryIntervalMs: cadence(deliveryIntervals), png,
-    inputRoundTripMs: inputRoundTrips, hostInputMs: hostInputTimes,
+    inputRoundTripMs: inputRoundTrips, hostInputMs: hostInputTimes, host: hostSummary(),
   };
   execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-threads', '1', '-i', video,
     '-vf', `select=eq(n\\,${Math.floor(count * .75)})`, '-frames:v', '1', png]);

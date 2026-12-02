@@ -18,12 +18,17 @@ class TvVideo extends StatefulWidget {
 
 class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
   static const _video = MethodChannel('world.ai/video');
+  // The decoder and its surface are shared by every TvVideo. One holds them at a time, and only the
+  // holder closes them, so a renderer flipped away mid-connect cannot close its successor's decoder.
+  static Completer<void>? _videoHeld;
+  Completer<void>? _holding;
   WebSocket? _socket;
   bool _ready = false;
   bool _connecting = false;
   bool _flowControl = false;
   int _inputId = 0;
   final _inputClock = Stopwatch()..start();
+  final _keyClock = Stopwatch()..start();
   final _pendingInput = <int, int>{};
   String _status = 'Connecting to AI World…';
   bool _failed = false;
@@ -88,6 +93,14 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
             continue;
           }
           _flowControl = (message['frameWindow'] as int? ?? 0) > 0;
+          if (_holding == null) {
+            // A renderer flipped away may still be releasing them.
+            for (var held = _videoHeld; held != null; held = _videoHeld) {
+              await held.future;
+            }
+            if (!mounted) break;
+            _holding = _videoHeld = Completer<void>();
+          }
           await _video.invokeMethod<void>('open', {
             'width': message['width'] as int,
             'height': message['height'] as int,
@@ -97,7 +110,12 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
           if (!mounted) break;
           setState(() => _ready = true);
         } else if (data is List<int>) {
-          await _video.invokeMethod<void>('frame', {'bytes': data is Uint8List ? data : Uint8List.fromList(data)});
+          final waiting = await _video.invokeMethod<bool>('frame', {'bytes': data is Uint8List ? data : Uint8List.fromList(data)});
+          // A decoder that lost its place asks for a key frame instead of waiting for the next one.
+          if (waiting == true && _flowControl && _keyClock.elapsedMilliseconds >= 500) {
+            _keyClock.reset();
+            socket.add(jsonEncode({'keyFrame': true}));
+          }
           if (_flowControl && ++frames % 2 == 0) socket.add(jsonEncode({'videoAck': frames}));
         }
       }
@@ -105,11 +123,22 @@ class _TvVideoState extends State<TvVideo> with WidgetsBindingObserver {
     } catch (error) {
       debugPrint('TV video stopped: $error');
     } finally {
-      await _socket?.close();
+      final socket = _socket;
       _socket = null;
       _flowControl = false;
       _pendingInput.clear();
-      await _video.invokeMethod<void>('close');
+      if (_holding case final holding?) {
+        _holding = null;
+        try {
+          await _video.invokeMethod<void>('close');
+        } catch (error) {
+          debugPrint('TV video close failed: $error');
+        } finally {
+          if (identical(_videoHeld, holding)) _videoHeld = null;
+          holding.complete();
+        }
+      }
+      await socket?.close();
       _connecting = false;
       if (mounted) {
         setState(() {

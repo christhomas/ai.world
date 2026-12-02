@@ -37,10 +37,24 @@ For hardware video playtests, run `node tools/mobile/serve-tv-video.mjs` on the 
 render device available to Chromium. Set `TV_GAME_TOKEN` privately and set
 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` if using a custom browser. The stream listens on loopback port 8794.
 Forward that port for development and set `TV_VIDEO_HOST` to `ws://127.0.0.1:8794/video` in the APK's
-private build configuration. This build streams a 960×540 demo world with its HUD. It uses a fresh
-browser session for each connection. Audio and the app's saved games are outside this playtest path.
+private build configuration. This build streams a 1280×720 demo world with its HUD. The service loads
+that world once, at start, and keeps it: it draws only while a TV watches and is frozen in
+between, so a reconnecting TV resumes the same game within a moment. Audio and the app's saved games are outside this playtest path.
 Run `node tools/mobile/measure-tv-video.mjs` against the service with the same token to drive the
-game offscreen and check the decoded frame rate against 30 FPS.
+game offscreen and check the decoded frame rate against 30 FPS. It also reports the host's encode
+time, frame interval jitter and latency from tab capture to the socket. Set `TV_VIDEO_HEIGHT=1080`
+on the service to stream 1080p instead of 720p. `TV_VIDEO_TEST_PATTERN=1` streams a moving test
+pattern instead of the game, and `TV_VIDEO_SOFTWARE_GL=1` draws with SwiftShader when the render
+device is unavailable. Both are for measurement only. `TV_VIDEO_BITRATE` (bits per second) and
+`TV_VIDEO_KEY_SECONDS` (the key frame interval, default 4) tune the stream for a slower link; a
+viewer can also send `{"keyFrame":true}` to ask for a key frame at once.
+
+A build configured with both `TV_GAME_HOST` and `TV_VIDEO_HOST` carries both renderers: the TV
+drawing the world itself, and the Ryzen's video of it. Click both thumbsticks together (within 0.4 s of each other) to flip
+between them; the app keeps the last choice. `TV_RENDERER=native` or `video` (the default) picks
+the first one shown on a fresh install. The two sides play separate games: flipping away from
+the TV renderer saves and leaves its game, and the video side picks up its demo world where it
+was left.
 
 Pair a Bluetooth controller in Android TV's accessory settings. A phone joystick app can use
 the same controls if it pairs as a standard Bluetooth HID gamepad and sends Android gamepad
